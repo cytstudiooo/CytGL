@@ -200,6 +200,32 @@ void cgl_math_polar_q6(int16_t cx, int16_t cy, cgl_angle_t a, int16_t radius,
 uint16_t cgl_math_frac_q8(int32_t value, int32_t vmin, int32_t vmax);
 
 /**
+ * The **inverse** of `cgl_math_frac_q8()`: the value that is `t_q8` of the way
+ * from `vmin` to `vmax`.
+ *
+ * It exists because a draggable control runs the mapping the other way round:
+ * `cgl_bar` and `cgl_arc_gauge` only ever ask "where does this value sit", while
+ * `cgl_slider` is told "the finger is here" and has to answer "which value is
+ * that". Writing that division a second time inside the slider would be the
+ * third place in the framework that knows how a range maps onto a length, and
+ * the one place where a rounding difference from the other two would be
+ * invisible (a slider whose handle sits one pixel away from where the same value
+ * would be drawn by a bar is a bug nobody can see).
+ *
+ * `t_q8 == 0` returns `vmin` and `t_q8 >= 256` returns `vmax` **exactly**; the
+ * interior truncates towards `vmin`, so the round trip
+ * `value -> frac_q8 -> value_q8` never overshoots the value it started from.
+ * `vmax <= vmin` is a rejected range and returns `vmin` rather than dividing by
+ * zero (the same rule `cgl_math_frac_q8()` follows).
+ *
+ * The interior is computed as `(span >> 8) * t + ((span & 0xFF) * t >> 8)`,
+ * which is `floor(span * t / 256)` without ever forming `span * t` -- the
+ * product overflows 32 bits as soon as the range is wider than 2^24, and this
+ * framework has no `int64` to widen it with.
+ */
+int32_t cgl_math_value_q8(int32_t vmin, int32_t vmax, uint16_t t_q8);
+
+/**
  * Integer square root: `floor(sqrt(v))`, no libm and no floating point.
  *
  * It exists because the rasterizer needs it and cannot have `sqrtf()` (see the note

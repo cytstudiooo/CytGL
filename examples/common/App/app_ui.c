@@ -54,6 +54,18 @@
 #include "app_page_menu.h"
 #include "app_page_info.h"
 #include "app_page_clock.h"
+#if APP_FX_FLIPCLOCK
+#include "app_page_flipclock.h"
+#endif
+#if APP_FX_IMAGE
+#include "app_page_image.h"
+#endif
+#if APP_FX_SHOWCASE
+#include "app_page_showcase.h"
+#include "app_page_gallery.h"
+#include "app_page_fx.h"
+#include "app_page_rigid.h"
+#endif
 
 typedef struct
 {
@@ -74,6 +86,26 @@ typedef struct
     app_page_menu_t menu;
     app_page_info_t info;
     app_page_clock_t clock; /**< no ext module and no borrowed RAM: always present */
+#if APP_FX_FLIPCLOCK
+    app_page_flipclock_t flip; /**< ditto, but this build decides (app_fx_config.h) */
+#endif
+#if APP_FX_SHOWCASE
+    /* The three demonstration pages. They carry the round's whole RAM bill: the
+       rigid page alone holds a `cgl_phys2d_t` (13 KB with the reference pool) and
+       the particle page three 2 KB emitter pools -- which is precisely why they are
+       behind a switch that the 32 KB board leaves off (app_fx_config.h). */
+    app_page_showcase_t showcase;
+    app_page_gallery_t gallery;
+    app_page_fx_t fx;
+    app_page_rigid_t rigid;
+#endif
+#if APP_FX_IMAGE
+    /* The image page. The cheapest of the optional pages by a wide margin -- five
+       widgets, ~500 B of widget state -- and the most expensive by flash, at
+       49 800 B of baked assets. That asymmetry is the whole reason the gate is
+       stated in flash terms rather than RAM terms (app_fx_config.h). */
+    app_page_image_t image;
+#endif
 } app_ui_t;
 
 static app_ui_t s_app;
@@ -119,6 +151,18 @@ static const cgl_page_desc_t s_pages[] = {
     { "bullet", (cgl_page_t *)&s_app.bullet, app_page_bullet_attach },
 #endif
     { "clock", (cgl_page_t *)&s_app.clock, app_page_clock_attach },
+#if APP_FX_FLIPCLOCK
+    { "flipclock", (cgl_page_t *)&s_app.flip, app_page_flipclock_attach },
+#endif
+#if APP_FX_SHOWCASE
+    { "showcase", (cgl_page_t *)&s_app.showcase, app_page_showcase_attach },
+    { "gallery", (cgl_page_t *)&s_app.gallery, app_page_gallery_attach },
+    { "fx", (cgl_page_t *)&s_app.fx, app_page_fx_attach },
+    { "rigid", (cgl_page_t *)&s_app.rigid, app_page_rigid_attach },
+#endif
+#if APP_FX_IMAGE
+    { "image", (cgl_page_t *)&s_app.image, app_page_image_attach },
+#endif
     { "info", (cgl_page_t *)&s_app.info, app_page_info_attach },
 };
 
@@ -173,6 +217,27 @@ int app_ui_build(void)
     s_links.info = &a->info;
     s_links.menu = &a->menu;
     s_links.clock = &a->clock;
+#if APP_FX_FLIPCLOCK
+    s_links.flip = &a->flip;
+#else
+    s_links.flip = NULL; /* this build has no split-flap clock page (app_fx_config.h) */
+#endif
+#if APP_FX_SHOWCASE
+    s_links.showcase = &a->showcase;
+    s_links.gallery = &a->gallery;
+    s_links.fx = &a->fx;
+    s_links.rigid = &a->rigid;
+#else
+    s_links.showcase = NULL; /* this build has no showcase pages (app_fx_config.h) */
+    s_links.gallery = NULL;
+    s_links.fx = NULL;
+    s_links.rigid = NULL;
+#endif
+#if APP_FX_IMAGE
+    s_links.image = &a->image;
+#else
+    s_links.image = NULL; /* this build has no image page (app_fx_config.h) */
+#endif
 
     s_ctx.screen = screen;
     s_ctx.nav = nav;

@@ -24,6 +24,12 @@
 #include "app_page_smash.h"
 #include "app_page_info.h"
 #include "app_page_clock.h"
+#if APP_FX_FLIPCLOCK
+#include "app_page_flipclock.h"
+#endif
+#if APP_FX_SHOWCASE
+#include "app_page_showcase.h"
+#endif
 
 /* -------------------------------------------------------------------------- */
 /* Layout constants                                                           */
@@ -40,9 +46,31 @@
 
 #define MENU_ITEM_X 14
 #define MENU_ITEM_W (CGL_CFG_SCREEN_W - (2 * MENU_ITEM_X)) /* 292 */
+/* --- the item rows ---------------------------------------------------------
+ * The pitch is chosen so that the last row's bottom edge stays above
+ * MENU_COUNTER_Y (130); the row height may never go below the font's 16 px, since
+ * the label would clip. With all the optional pages present the menu is six rows
+ * and that is where the arithmetic runs out -- 27 + 6*16 + 5*1 = 128, i.e. one or
+ * two pixels of slack against a 16 px glyph in a 16 px row. That is the pressure
+ * the showcase submenu was invented to relieve (see app_page_showcase.h): a
+ * hand-computed pitch does not scale, and a list does.
+ *
+ * The three smaller builds keep the roomier geometry they have always had, so
+ * their recordings do not move.
+ * ------------------------------------------------------------------------ */
+#if APP_FX_SHOWCASE && APP_FX_FLIPCLOCK
+#define MENU_ITEM_H 16
+#define MENU_ITEM_GAP 1
+#define MENU_ITEM_Y0 27
+#elif APP_FX_SHOWCASE || APP_FX_FLIPCLOCK
+#define MENU_ITEM_H 18
+#define MENU_ITEM_GAP 2
+#define MENU_ITEM_Y0 30
+#else
 #define MENU_ITEM_H 20
 #define MENU_ITEM_GAP 4
 #define MENU_ITEM_Y0 34
+#endif
 
 /** The readout line and the footer below the four items (which end at y = 125). */
 #define MENU_COUNTER_Y 130
@@ -69,7 +97,13 @@
  * apart.
  */
 static const char *const s_menu_names[APP_MENU_ITEMS] = {
-    "Watch Face", "Logo Smash", "Bullet Time", "System Info"
+    "Watch Face", "Logo Smash", "Bullet Time", "System Info",
+#if APP_FX_FLIPCLOCK
+    "Flip Clock",
+#endif
+#if APP_FX_SHOWCASE
+    "Showcase"
+#endif
 };
 
 static void menu__place_highlight(app_page_menu_t *p, int32_t y)
@@ -225,6 +259,14 @@ static cgl_page_t *menu__target(const app_page_menu_t *p, uint8_t index)
         return (l->bullet != NULL) ? &l->bullet->base : NULL;
     case APP_MENU_ITEM_INFO:
         return (l->info != NULL) ? &l->info->base : NULL;
+#if APP_FX_FLIPCLOCK
+    case APP_MENU_ITEM_FLIP:
+        return (l->flip != NULL) ? &l->flip->base : NULL;
+#endif
+#if APP_FX_SHOWCASE
+    case APP_MENU_ITEM_SHOWCASE:
+        return (l->showcase != NULL) ? &l->showcase->base : NULL;
+#endif
     default:
         return NULL;
     }
@@ -271,6 +313,9 @@ static void menu__frame(cgl_page_t *page, const cgl_clock_t *clk)
        there (a host test may still pass NULL, which simply makes the item dead). */
     struct app_page_clock *clkpage = ((p->links != NULL) ? p->links->clock : NULL);
     const clock_time_t *now = (clkpage != NULL) ? app_page_clock_now(clkpage) : NULL;
+#if APP_FX_FLIPCLOCK
+    struct app_page_flipclock *flippage = ((p->links != NULL) ? p->links->flip : NULL);
+#endif
     uint32_t shown = 0u;
     uint8_t kind = 0u;
 
@@ -294,6 +339,11 @@ static void menu__frame(cgl_page_t *page, const cgl_clock_t *clk)
      *     "Bullet Time" -> TIME, the bullet time page's Q8 time scale. "x1.00" is
      *                      real time, "FROZEN" is scale 0, and watching it ramp is
      *                      the whole effect in one number.
+     *     "Flip Clock"  -> TIME, the split-flap clock's own reading, on the same
+     *                      line and in the same shape as the watch face's -- which
+     *                      is also the check that the two pages agree about the time
+     *                      (they are anchored at the same reading, see
+     *                      app_page_flipclock.h's FLIP_START_*).
      *
      *   `kind` is what makes "the line changed" distinguishable from "the line now
      *   shows a different quantity": the readouts share one label, so without it a
@@ -308,6 +358,15 @@ static void menu__frame(cgl_page_t *page, const cgl_clock_t *clk)
             shown = app_page_clock_seconds_of_day(clkpage);
         }
         break;
+#if APP_FX_FLIPCLOCK
+    case APP_MENU_ITEM_FLIP:
+        if (flippage != NULL)
+        {
+            kind = 3u;
+            shown = app_page_flipclock_seconds_of_day(flippage);
+        }
+        break;
+#endif
     case APP_MENU_ITEM_BULLET:
         if (bullet != NULL)
         {
@@ -328,17 +387,20 @@ static void menu__frame(cgl_page_t *page, const cgl_clock_t *clk)
         switch (kind)
         {
         case 2u:
+        case 3u:
         {
-            /* "TIME HH:MM:SS", hand-built: the label API formats one integer, and
-               there is no printf in this project's dependency set. */
-            char t[14];
+            /* "TIME HH:MM:SS" (the watch face) or "FLIP HH:MM:SS" (the split-flap
+               clock), hand-built: the label API formats one integer, and there is
+               no printf in this project's dependency set. */
+            char t[16];
+            const char *tag = (kind == 3u) ? "FLIP " : "TIME ";
             uint32_t sod = shown;
+            uint8_t i;
 
-            t[0] = 'T';
-            t[1] = 'I';
-            t[2] = 'M';
-            t[3] = 'E';
-            t[4] = ' ';
+            for (i = 0u; i < 5u; i++)
+            {
+                t[i] = tag[i];
+            }
             t[5] = (char)('0' + (uint8_t)(((sod / 3600u) % 24u) / 10u));
             t[6] = (char)('0' + (uint8_t)((sod / 3600u) % 10u));
             t[7] = ':';
@@ -390,11 +452,21 @@ static bool menu__event(cgl_page_t *page, const cgl_event_t *ev)
         return true;
 
     case CGL_EV_KEY_LONG:
-        /* * Only this page swallows KEY_LONG ("enter the selected item"). Other
-           pages do not swallow it, so the CGL_EV_BACK that immediately follows
-           is interpreted by the navigator as "go back". This is why
-           "long press = back" only takes effect on the pages that need it,
-           instead of every page writing it out again. */
+        /* This page swallows KEY_LONG ("enter the selected item"). Other pages do
+           not swallow it, so the CGL_EV_BACK that immediately follows is
+           interpreted by the navigator as "go back". This is why "long press =
+           back" only takes effect on the pages that need it, instead of every page
+           writing it out again.
+
+           Note what this costs: a page can only *spend* a long press this way at the
+           **bottom** of the stack, because at depth > 1 the navigator answers the
+           BACK itself and the push would be discarded before anything drew. The
+           showcase submenu therefore opens with a **double tap** instead -- one event,
+           nothing behind it, so nothing to undo. See app_page_showcase.h.
+
+           The BACK that follows is then *also* swallowed below, and it does not have
+           to be: at depth 1 the BACK reaches the page anyway, and "there is nowhere
+           to go back to" is the honest answer for a root. */
         menu__activate(p);
         return true;
 

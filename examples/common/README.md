@@ -29,6 +29,7 @@ goes through one of the seams below, and the *project* fills it in:
 | the LCD transport instance | `BSP/board_lcd.c` — `board_lcd_bus()`, declared in `BSP/board_lcd.h` |
 | the millisecond clock (App/app.c paces its super loop with it) | `cgl_port_board_tick_ms()` in the project's `cgl_port.c` — never a chip HAL header |
 | how bright the panel comes up (`App/app_ui.c`) | `CGL_PORT_BOOT_BACKLIGHT_PERCENT` in the project's `cgl_port.h` (100 on the G431, 18 on the H563) |
+| which optional pages the build contains | the `Defines` list in the project's `CytGL.rproj`, read by `App/app_fx_config.h` — e.g. `APP_FX_FLIPCLOCK` is 1 on the H563 and 0 on the G431 (a 32 KB part), so the split-flap clock page is in one demo and absent from the other, menu row included |
 
 Both projects put `../common/App`, `../common/BSP` and `../common/Devices` on
 their `IncludePaths` and `SourcePaths` (see `CytGL.rproj`), so shared code needs

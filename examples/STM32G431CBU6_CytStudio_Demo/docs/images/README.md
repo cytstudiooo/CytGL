@@ -17,6 +17,53 @@ ctest --test-dir build/host -R "render|bar" --output-on-failure
 directory holds snapshot copies of a few of those frames (renamed to `01..07`), which is handy for
 referencing from the documentation and for people who do not have gcc installed.
 
+## GIFs (`gifs/`)
+
+`gifs/` holds seven animated GIFs of the same PC-rendered UI, one take per effect. They come from a
+different program than the stills: `tests/anim_frames.c` records **every** frame of a scene at the
+firmware cadence (16 ms), and `tools/ppm2gif.py` packs the frames into one GIF. One command rebuilds
+all seven, which takes well under a minute and needs nothing but the host toolchain and Pillow:
+
+```powershell
+tools/make_gifs.ps1                 # -> docs/images/gifs/*.gif
+tools/make_gifs.ps1 -Scenes clock -KeepFrames -Scale 2
+```
+
+| File | Recorded frames | Scene | What it shows |
+|---|---|---|---|
+| `menu.gif` | 88 | `menu` | the highlight bar sliding over the four items, driven by real key events (the bar is a 140 ms tween) |
+| `trans.gif` | 108 | `trans` | the transition gallery: `S_IN`/`S_OUT` (the watch), `GENIE_IN`/`GENIE_OUT` (the smash page) and `COVER_UP` (the info overlay) |
+| `clock.gif` | 184 | `clock` | the entrance reveal (the hands sweep up from 12:00, the chapter ring fills) and then the ticking second hand with its comet trail |
+| `flip.gif` | 306 | `flip` | the split-flap clock: all six cards turning on entry, then one digit a second, the `:09 -> :10` rollover and a whole-display flip on a short press |
+| `smash.gif` | 190 | `smash` | one full round: the heavy ball inbound, the impact, the scatter, the settle and the self-rebuild |
+| `bullet.gif` | 89 | `bullet` | bullet time: inbound, impact, the freeze ramp and the first 90° of the orbit around debris that is not moving |
+| `overlay.gif` | 75 | `overlay` | the info page as a translucent overlay (alpha 190): the dot matrix below keeps being drawn -- and stays frozen -- through it |
+
+Every GIF loops, and each frame directory also gets a `scene.txt` with the frame count, the
+per-frame delay and the chapter marks ("frame 44 is where `GENIE_IN` starts"), so a reader can tie
+any moment in the animation back to the code. `-KeepFrames` keeps those frame directories. The
+frame count above is what was recorded at 16 ms per frame; the GIF itself stores fewer, longer
+frames, because the encoder merges consecutive identical frames (a held screen is time passing, not
+information) -- the total playing time is unchanged, so a tick that holds still really does hold.
+
+> Playing a milestone snapshot set as a GIF is a slideshow, not an animation: the recorder exists
+> because a GIF is the frames *in between*. That is why these are recorded rather than assembled from
+> the `01..07` stills above, and why the encoder can also be pointed at `build/frame*.ppm` from
+> `render_test` (its transitions become a GIF the same way, though with visible cuts where the test
+> skips ahead).
+
+> **One of the seven is not in *this* board's firmware.** `flip.gif` records the split-flap clock
+> page, and the G431 demo leaves that page out (`APP_FX_FLIPCLOCK 0` in its `CytGL.rproj`: it costs
+> 7.6 KB of flash and 568 B of RAM, so the H563 demo is the one that builds it). The recorder is a
+> PC program with every page compiled in, so it records the page whatever the board's build contains:
+> the GIF documents what the page looks like, not what this board boots into. See
+> `../../../../common/App/app_fx_config.h` for the switch and the measured numbers.
+>
+> The same thing is visible in `menu.gif` and `trans.gif`: they were recorded before the page
+> existed, so they show the **four**-row menu this board really boots into, while a fresh
+> `tools/make_gifs.ps1` would record five rows (the recorder's menu contains every page this build
+> has). Those two are deliberately left as they are.
+
 ## The two animations in the UI
 
 | Element | Colour | Notes |

@@ -42,9 +42,26 @@
 #include <cytgl/cgl_screen.h>
 
 #include "app_ctx.h"
+#include "app_fx_config.h" /* APP_FX_FLIPCLOCK: does this build contain the flip clock? */
 
-/** Number of menu items. */
+/**
+ * Number of menu items: four in every build, five when the split-flap clock page is
+ * part of it (`APP_FX_FLIPCLOCK`, see app_fx_config.h).
+ *
+ * WARNING: this is derived and not written down, and the layout below follows it,
+ * because the alternative is a menu whose last row is off the bottom of the panel
+ * in exactly one of the builds. With all the optional pages present it is **six**
+ * rows, which is where a hand-computed row pitch stops fitting: see the geometry
+ * table in app_page_menu.c, and note that this is the pressure that made the
+ * showcase submenu a `cgl_list` instead of three more rows here.
+ */
+#if APP_FX_SHOWCASE && APP_FX_FLIPCLOCK
+#define APP_MENU_ITEMS 6
+#elif APP_FX_SHOWCASE || APP_FX_FLIPCLOCK
+#define APP_MENU_ITEMS 5
+#else
 #define APP_MENU_ITEMS 4
+#endif
 
 /**
  * Item order. The watch face leads because it is the one page a build **always**
@@ -52,11 +69,30 @@
  * two effect pages into items that show but do nothing, and a menu whose first
  * entries are dead reads as broken. The effects are the interesting pages; the
  * watch face is the reliable one, so it goes on top.
+ *
+ * The split-flap clock, when the build has it, is **last** on purpose: the first
+ * four rows are then identical in every build, so the page a given number of "next"
+ * presses lands on does not depend on a switch -- which is what lets
+ * tests/anim_frames.c walk the menu by index and still record the same four
+ * transitions in both configurations.
  */
 #define APP_MENU_ITEM_CLOCK 0u
 #define APP_MENU_ITEM_SMASH 1u
 #define APP_MENU_ITEM_BULLET 2u
 #define APP_MENU_ITEM_INFO 3u
+#if APP_FX_FLIPCLOCK
+#define APP_MENU_ITEM_FLIP 4u
+#endif
+#if APP_FX_SHOWCASE
+/** The showcase submenu. It goes **last**, for the reason the split-flap clock
+    does: the entries before it are then identical in every build, so the page a
+    given number of presses lands on does not depend on a switch. */
+#if APP_FX_FLIPCLOCK
+#define APP_MENU_ITEM_SHOWCASE 5u
+#else
+#define APP_MENU_ITEM_SHOWCASE 4u
+#endif
+#endif
 
 /* The menu's pages come from `links` (ctx->app), not from constructor parameters.
    This header used to forward declare `struct app_page_bullet` and include the other

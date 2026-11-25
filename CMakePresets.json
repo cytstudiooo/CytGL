@@ -1,0 +1,97 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "minimal",
+      "inherits": "base",
+      "displayName": "Core only",
+      "description": "libcytgl.a and nothing else: no 2.5D module, no tests, no examples, no port template. This is what a firmware that just wants the widgets pays for, and it is the preset to measure flash against.",
+      "cacheVariables": {
+        "CYTGL_BUILD_EXT": "OFF",
+        "CYTGL_BUILD_TESTS": "OFF",
+        "CYTGL_BUILD_EXAMPLES": "OFF",
+        "CYTGL_PORT_TEMPLATE": "OFF"
+      }
+    },
+    {
+      "name": "with-physics",
+      "inherits": "base",
+      "displayName": "Core + 2.5D module",
+      "description": "The core plus the optional cgl_phys2d / cgl_iso2d / cgl_particles module (cytgl::ext). Opt-in linking is what keeps a consumer who does not want it at 0 bytes, so this is a separate preset rather than a default.",
+      "cacheVariables": {
+        "CYTGL_BUILD_EXT": "ON",
+        "CYTGL_BUILD_TESTS": "OFF",
+        "CYTGL_BUILD_EXAMPLES": "OFF",
+        "CYTGL_PORT_TEMPLATE": "ON"
+      }
+    },
+    {
+      "name": "with-all-ext",
+      "inherits": "base",
+      "displayName": "Everything",
+      "description": "Every optional piece: the module, the tests and the example targets. NOTE: the STM32 demo target is EXCLUDE_FROM_ALL and shells out to the ARM toolchain (or prints how to open it in CytStudio), so this preset is safe on a machine with no cross compiler.",
+      "cacheVariables": {
+        "CYTGL_BUILD_EXT": "ON",
+        "CYTGL_BUILD_TESTS": "ON",
+        "CYTGL_BUILD_EXAMPLES": "ON",
+        "CYTGL_PORT_TEMPLATE": "ON"
+      }
+    },
+    {
+      "name": "host-test",
+      "inherits": "base",
+      "displayName": "PC regression suite",
+      "description": "The PC (host) build of the regression suite. The tests compile the real framework sources against in-memory display drivers, so this is the preset to run before committing anything that touches a rasteriser.",
+      "cacheVariables": {
+        "CYTGL_BUILD_EXT": "ON",
+        "CYTGL_BUILD_TESTS": "ON",
+        "CYTGL_BUILD_EXAMPLES": "OFF",
+        "CYTGL_PORT_TEMPLATE": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "minimal",
+      "configurePreset": "minimal"
+    },
+    {
+      "name": "with-physics",
+      "configurePreset": "with-physics"
+    },
+    {
+      "name": "with-all-ext",
+      "configurePreset": "with-all-ext"
+    },
+    {
+      "name": "host-test",
+      "configurePreset": "host-test"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "host-test",
+      "configurePreset": "host-test",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    }
+  ]
+}

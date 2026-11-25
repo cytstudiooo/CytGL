@@ -32,6 +32,7 @@ no hard-coded panel geometry.
 ![动图演示](./examples/STM32G431CBU6_CytStudio_Demo/docs/images/gifs/menu.gif)
 ![动图演示](./examples/STM32G431CBU6_CytStudio_Demo/docs/images/gifs/trans.gif)
 ![动图演示](./examples/STM32G431CBU6_CytStudio_Demo/docs/images/gifs/clock.gif)
+![动图演示](./examples/STM32G431CBU6_CytStudio_Demo/docs/images/gifs/flip.gif)
 
 ## 1. Why band rendering
 
@@ -57,11 +58,14 @@ Everything else follows from that decision:
 | Area | Content |
 |---|---|
 | Types | RGB565 colours, points, rects (inclusive on both edges), input events, one blend formula |
-| Canvas | Band canvas with clip, pan and non-linear warp; pixel, line, rect, disc, dot, blit; antialiased circle, thick line and arc; per-primitive ink alpha; group-opacity scratch |
+| Canvas | Band canvas with clip, pan and non-linear warp; pixel, line, rect, disc, dot, blit; antialiased circle, thick line and arc; linear and radial colour ramps (multi-stop); per-primitive ink alpha; group-opacity scratch |
 | Integer maths | 16-bit angles, Q8 sine/cosine with linear interpolation, polar mapping, range fraction, integer square root |
 | Fonts | 8x16 and 12x24 ASCII dot-matrix fonts, row-major with bit 0 leftmost |
 | Widget tree | Parent/child tree in absolute coordinates, clipping, culling, subtree translation, subtree warp, hit testing, event dispatch, a single global damage sink |
-| Built-in widgets | `cgl_panel` (background/border), `cgl_label` (fixed-length text, hand-written integer formatting), `cgl_bar` (arbitrary signed range, both orientations, border, segments, tweened value) |
+| Layout | `cgl_layout`: one-shot frame layout -- packing with alignment, equal splitting that ends flush, grids with column/row spans. Computes frames and nothing else, so no widget knows it exists |
+| Effects | `cgl_blur`: feathered rectangles and discs computed from the geometry (band-independent, so a soft edge and a shadow have no seam and need no scratch), an in-band box blur with a scrim for frosted glass (exact horizontally, band-limited vertically -- and the calls where that bit are counted), and the `cgl_shadow` widget built on the soft shapes |
+| Built-in widgets | `cgl_shadow` (drop shadow: an earlier sibling, because a panel's `CGL_WF_CLIP` stops it drawing outside its own frame), `cgl_panel` (background/border), `cgl_label` (fixed-length text, hand-written integer formatting), `cgl_bar` (arbitrary signed range, both orientations, border, segments, tweened value), `cgl_button` (press/release/disabled, rounded corners, optional ramp, touch + focused keys, click callback), `cgl_slider` (draggable, arbitrary signed range, both orientations), `cgl_toggle` (animated switch: one tween drives the knob and the track colour), `cgl_icon` (tintable 1-bit mask sharing the font's storage convention, integer scaling, align), `cgl_list` (scrolling list over a caller-owned item array: cursor, whole-row scroll, tap-vs-drag arbitration, scrollbar) |
+| Input | `cgl_touch`: single-finger gesture recogniser -- tap, long press, drag (begin/move/end), four-way swipe -- over the raw `CGL_EV_TOUCH_*` stream, plus two one-line helpers that turn swipes into page navigation. It never consumes an event, so a page can own a slider *and* navigate on swipes |
 | Radial toolkit | `cgl_arc`: coverage ramp, tapered antialiased needle rasteriser, shaded radial surfaces with optional baked tables, ring-gauge widget, five alpha wrappers over the canvas primitives |
 | Watch face | `cgl_watch`: shaded dial, recessed ring, chapter ring, three tapered hands, hub, optional comet trail and crystal cover; time base plus a counted calendar, no RTC required |
 | Display | Driver vtable, double-buffered band presentation with asynchronous pixel push, damage accumulation |
@@ -96,10 +100,11 @@ flash and RAM.
 
 | Effect | Engines | Painter |
 |---|---|---|
-| Fixed-point 2.5D physics and projection | `cgl_phys2d` (Q12.4 circle world, uniform-grid broad phase, inelastic solver, presentation-only vertical axis), `cgl_iso2d` (orthographic camera fit, counting-sort depth order), `cgl_iso2d_phys2d` (the one bridge) | application's own, or the module's shatter painter |
+| Fixed-point 2.5D physics and projection | `cgl_phys2d` (Q12.4 circle world, uniform-grid broad phase, inelastic solver, presentation-only vertical axis, a per-world time scale, optional distance constraints -- soft springs and rigid links -- and optional static capsule barriers, which never enter the broad phase at all), `cgl_iso2d` (orthographic camera fit, counting-sort depth order), `cgl_iso2d_phys2d` (the one bridge) | application's own, or the module's shatter painter |
 | Particle cloud | `cgl_particles` (Q8.8, 12 bytes per particle, orbiting camera, reciprocal-table perspective divide, generated sine table) | `cgl_particles_view` |
 | Shatter scene | `cgl_debris` (bitmap to rigid-body cloud, camera fit, SMASH/SETTLE cycle) | `cgl_debris_view` |
 | Gravity ball | `cgl_bounce` (semi-implicit gravity, four walls, restitution, self-healing by identity) | `cgl_bounce_view` plus a standalone ball widget |
+| Programmable particle emitter | `cgl_emitter` (Q12.4 screen space, 16 bytes per particle, spawn descriptor, rate, variable lifetime, colour ramp over life, one collider with an optional callback) | `cgl_emitter_view` (three draw modes, per-particle alpha) |
 
 The engine translation units include only the freestanding C headers. The painter files are
 the only part that includes `cgl_canvas.h`, and they are added to the module target only when
@@ -155,11 +160,25 @@ ctest --test-dir build/host --output-on-failure
 ctest --test-dir build/host -R alpha_test --output-on-failure   # one test
 ```
 
+`CMakePresets.json` names the common configurations (`minimal`, `with-physics`, `with-all-ext`,
+`host-test`) so that they do not have to be remembered as `-D` flags; each writes into its own
+`build/<preset>/` directory:
+
+```bash
+cmake --list-presets
+cmake --preset host-test && cmake --build --preset host-test && ctest --preset host-test
+```
+
 The tests compile and run the real framework sources against mock display drivers that write
 into memory arrays, so the assertions check shipping code paths pixel by pixel. Rendering
 tests also write viewable `frameNN.ppm` and `.bmp` snapshots. The only seam between the panel
 driver and the band presenter is the `cgl_display_drv_t` vtable, which is what makes this
 possible.
+
+The same mock panel also backs `tests/anim_frames.c`, which records **every** frame of one
+demo scene at the firmware cadence. That is the input of an animated GIF -- a milestone
+snapshot set replay as an animation reads as a slideshow -- and `tools/make_gifs.ps1` turns it
+into one (see section 9).
 
 ---
 
@@ -382,6 +401,56 @@ The resolution order is page declaration, then the caller's request, then the pe
 default. The one exception is an explicit `CGL_TRANS_NONE`, which always wins so that "cut
 instantly this time" remains expressible.
 
+### Composed transitions, and reversing one in flight
+
+A transition can also be described in full -- motion, fade, curve and duration -- with
+`cgl_page_trans_spec_t` and `cgl_page_nav_request_spec()`:
+
+```c
+static const cgl_page_trans_spec_t slide_and_fade = {
+    .trans = CGL_TRANS_SLIDE_LEFT, .fade = CGL_FADE_THROUGH,
+    .ease  = CGL_EASE_OUT_CUBIC,   .dur_ms = 260u,
+};
+cgl_page_nav_request_spec(nav, CGL_NAV_PUSH, page, &slide_and_fade, NULL);
+```
+
+The **fade is a channel orthogonal to the motion**, not a thirteenth enum value: it costs one
+byte in the running transition and one test in the layout pass, and it gives slide+fade,
+cover+fade and genie+fade for free (`CGL_TRANS_FADE` is simply that channel with no motion).
+
+A transition can also be **reversed while it is running**: the input lock keeps exactly one
+hole -- a `CGL_EV_BACK` during a `PUSH` -- and it re-aims the tween from wherever it is back
+to 0, undoing the navigation rather than completing it. The geometry is continuous at the flip
+by construction. `cgl_page_nav_reversals()` counts those; `cgl_page_nav_transitions()` does
+not.
+
+### The demonstration pages
+
+Three pages built on everything above, behind one switch (`APP_FX_SHOWCASE` in
+`App/app_fx_config.h`): a **gallery** (the layout engine, ramps, soft edges, the in-band blur,
+a shadow, and the list / slider / toggle / icon widgets), a **particles + gestures** page (a
+flame, a sweeping fountain and a rate-0 burst that a recognised TAP fires at the tap point),
+and a **rigid bodies** page (capsules as a corral, a rigid-link pendulum, a spring-to-a-
+kinematic-pointer drag, and the world's own time scale). The H563 demo builds them; the G431
+demo sets the switch to 0 and `--gc-sections` removes every byte.
+
+Two reports from the first hands-on session are recorded here too, because they are facts about
+**how the framework gets used** rather than details of a page. First, this board's key timeline
+is `KEY_DOWN -> (600 ms) KEY_LONG + CGL_EV_BACK -> (200 ms) KEY_REPEAT`, and the port turns the
+long press into "go back", which the navigator pops a *pushed* page on -- so a pushed page never
+receives a repeat, and "hold to scroll" does not exist on this hardware (two pages described it
+as a feature without it ever having run). A tap in the gallery now both walks the cursor one row
+and presses the focused button through the framework's own key path, and the showcase's cursor
+advances every time a demo hands the screen back, which is what makes all three demos reachable
+with one key. Second, the band renderer draws a widget once per **damaged band** it falls into,
+so a **radial** ramp covering the viewport is charged 38 times a frame: 1.4-2.2 ms of host CPU,
+and 144 ms per screen (8326x a flat fill) under the POP default's suction (warp) transition --
+which is the 130 ms/frame the exit was choppy at. Replaced by a vertical ramp (the radial painter
+stays on the gallery's card) the particle page is 0.22-0.25 ms in the steady state, ~0.3 ms while
+entering or leaving, and **bus bound**: 49 173 pixels a frame is 12.69 ms at 62 MBits/s. The
+method, the numbers and the reproduction commands are in the manual's 28.6 and in
+`tests/perf_host_test.c` (`perf_probe`).
+
 ### Group opacity
 
 ```c
@@ -405,29 +474,41 @@ include/cytgl/           public API of the framework
   cgl_types.h            RGB565 colours, points, rects, events, blend formula
   cgl_math.h             integer trigonometry, polar maps, integer square root
   cgl_canvas.h           band canvas, software rasteriser, warp, ink alpha
+  cgl_gradient.h         integer colour ramps: linear and radial, multi-stop
+  cgl_blur.h             soft edges, drop shadows, in-band box blur (frost)
   cgl_font.h             dot-matrix fonts
   cgl_widget.h           retained-mode widget tree
+  cgl_layout.h           one-shot frame layout: packing and grids
   cgl_panel.h            built-in widget: background and border container
   cgl_label.h            built-in widget: text label
   cgl_bar.h              built-in widget: progress and level bar
+  cgl_button.h           built-in widget: push button (touch + focused keys)
+  cgl_slider.h           built-in widget: draggable slider
+  cgl_toggle.h           built-in widget: animated on/off switch
+  cgl_icon.h             built-in widget: tintable 1-bit icon mask
+  cgl_list.h             built-in widget: scrolling list over a caller-owned array
   cgl_arc.h              radial toolkit: shaded surfaces, tapered needles, ring gauge
   cgl_watch.h            built-in widget: analog watch face (built on cgl_arc)
   cgl_display.h          display vtable and band presenter
   cgl_time.h             the single frame clock
   cgl_anim.h             integer tweens and Q8 easing curves
   cgl_page.h             page objects, navigation stack, transitions
+  cgl_touch.h            single-finger gesture recogniser (tap/long press/drag/swipe)
   cgl_screen.h           display + clock + pages + input = one frame
   cgl_port.h             the porting contract
 
 include/ext/             public API of the optional module, included as <ext/...>
   cgl_ext_basis.h        the shared Q12.4 convention and the force-inline macro
-  cgl_phys2d.h           fixed-point circle physics with the 2.5D vertical axis
+  cgl_phys2d.h           fixed-point circle physics with the 2.5D vertical axis,
+                         the world's own time scale, optional distance constraints,
+                         and optional static capsule barriers
   cgl_iso2d.h            isometric camera and counting-sort depth order (knows no bodies)
   cgl_iso2d_phys2d.h     the only bridge between those two layers
   cgl_particles.h        Q8.8 particle engine (framework-free)
   cgl_debris.h           shatter scene: bitmap to rigid-body cloud, camera fit, cycle
   cgl_bounce.h           gravity ball: gravity, four walls, restitution
-  cgl_particles_view.h / cgl_debris_view.h / cgl_bounce_view.h   band painters
+  cgl_emitter.h          programmable particle emitter: descriptor, rate, ramp, collider
+  cgl_particles_view.h / cgl_emitter_view.h / cgl_debris_view.h / cgl_bounce_view.h   band painters
   cgl_*_config.h         compile-time knobs, split by layer
 
 src/core/                pure logic, fully hardware independent
@@ -509,7 +590,9 @@ keeps only its generated code, its pin map and its DMA engine.
 
 Build the demo by opening `examples/STM32G431CBU6_CytStudio_Demo/CytGL.cproj` in CytStudio,
 which carries the ARM toolchain the firmware needs, or by using the project's own build
-scripting.
+scripting. The PC-rendered frames of that demo -- stills and seven animated GIFs -- live in
+`examples/STM32G431CBU6_CytStudio_Demo/docs/images/`, and the README next to them says which
+command produced each one.
 
 ### Tooling
 
@@ -520,7 +603,34 @@ scripting.
 | `tools/mkparticletables.py` | Generates the particle engine's sine and reciprocal tables |
 | `tools/mkwatchlut.c` | Prints the watch module's default dial tables, which are then pasted into the source |
 | `tools/ppm_view.ps1` | Renders a PPM snapshot as character art in the terminal, with a brightness threshold for single-pixel dot matrices |
+| `tools/ppm2gif.py` | Packs a directory of PPM frames into one animated GIF (background, the GIF encoder; needs Pillow) |
+| `tools/make_gifs.ps1` | The whole GIF pipeline in one command: build the recorder, record every scene, encode every GIF |
 | `tests/test_image_out.c` | The only image writer: PPM and 24-bit BMP from an RGB565 buffer |
+
+### Animations as GIFs
+
+`tests/anim_frames.c` drives the real pages on the mock panel and writes every frame of one
+scene as `NNNN.ppm`, plus a `scene.txt` manifest (frame count, per-frame delay, chapter marks).
+It is built by the test suite but **not registered with CTest**: it is a recorder, and a few
+hundred frames per scene must not turn `ctest` into a 50 MB image dump.
+
+```powershell
+tools/make_gifs.ps1                                   # every scene -> docs/images/gifs/*.gif
+tools/make_gifs.ps1 -Scenes clock,bullet -Scale 2     # two scenes, upscaled 2x
+tools/make_gifs.ps1 -Scenes trans -KeepFrames         # keep the PPM frames for inspection
+```
+
+The scenes are `menu` (the sliding highlight bar), `trans` (the transition gallery: S_IN/S_OUT,
+GENIE_IN/OUT, COVER_UP), `clock` (the entrance reveal and the ticking second hand), `smash` (a
+full round of the logo smash), `bullet` (bullet time: impact, freeze, orbit) and `overlay` (the
+info page as a translucent overlay). The encoder can be pointed at any frame directory, so the
+milestone snapshots of the existing tests become animations too:
+
+```powershell
+build/host/anim_frames.exe bullet build/host/gifs/bullet
+python tools/ppm2gif.py build/host/gifs/bullet -o bullet.gif --colors 128 --dither none
+python tools/ppm2gif.py build/host/build -o transitions.gif --pattern "frame*.ppm" --delay-cs 8
+```
 
 ---
 

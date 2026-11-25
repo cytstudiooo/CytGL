@@ -95,6 +95,10 @@ set(CYTGL_EXT_SOURCES
     # The gravity ball: the smallest of the three effects, and the one a caller is
     # most likely to want on its own. Inside #if CGL_CFG_BOUNCE, same trade.
     cgl_bounce.c
+    # The screen space particle emitter: the programmable counterpart of
+    # cgl_particles (a descriptor and a rate, rather than one built cloud and one
+    # burst). Inside #if CGL_CFG_EMITTER, same trade.
+    cgl_emitter.c
 )
 
 # The **painters** are the half that shows something, so they include
@@ -106,6 +110,7 @@ set(CYTGL_EXT_VIEW_SOURCES
     cgl_particles_view.c
     cgl_debris_view.c
     cgl_bounce_view.c
+    cgl_emitter_view.c
 )
 
 if(TARGET cytgl)

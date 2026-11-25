@@ -38,6 +38,14 @@
   *                      a declaration made in on_create applies to this very navigation; after the declaration is
   *                      withdrawn (AUTO) the fallback is as before; an out-of-range type makes the whole call have no
   *                      effect and an out-of-range curve is clamped to LINEAR
+  *    M. composed transitions -- a descriptor (motion + fade + curve + duration) describes one navigation without
+  *                      touching the navigator's tables, the page's own declaration still outranks it, nonsense in
+  *                      the descriptor is degraded rather than obeyed, and the **fade channel is orthogonal to the
+  *                      motion** (slide + fade is a combination, and CGL_TRANS_FADE is that channel with no motion)
+  *    N. reversing in flight -- a BACK during a PUSH reverses the running transition in place: the geometry is
+  *                      continuous at the flip, the navigation is *undone* (stack + lifecycle + destroy/create all
+  *                      restored), `transitions` does not count it while `reversals` does, a BACK during a POP is
+  *                      still refused, and a request that is not the reverse keeps the old finish-then-apply path
   *
   *  Build / run: the canonical definition is tests/CMakeLists.txt -- this test
   *  links only the framework sources, no application code:
@@ -2372,6 +2380,349 @@ static void test_page_transition(void)
 }
 
 /* --------------------------------------------------------------------------
+ * M) Composed transitions: a descriptor, and the fade channel as an axis
+ *
+ * Two things are locked down here, and they are the two halves of "a transition is
+ * not one enum value":
+ *   - a caller can **describe** one navigation (motion + fade + curve + duration)
+ *     without touching the navigator's global tables, and the page's own
+ *     declaration still outranks it;
+ *   - the **fade channel is orthogonal to the motion**, so "slide and fade" is a
+ *     combination rather than a thirteenth enum value -- and `CGL_TRANS_FADE` is
+ *     simply that channel with no motion, which is what keeps its old behaviour
+ *     exactly (the swap at the midpoint stays invisible).
+ * ------------------------------------------------------------------------ */
+
+/** Does the lifecycle log contain this exact entry? */
+static bool log_has(const char *want)
+{
+    int i;
+
+    for (i = 0; i < s_log_n; i++)
+    {
+        if (strcmp(s_log[i], want) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Install `a` as the only page on the stack (depth 1), committed. */
+static void nav_home(cgl_page_nav_t *n, tpage_t *a, cgl_rect_t area)
+{
+    cgl_page_nav_init(n, "nav", area);
+    tp_init(a, "A", true);
+    (void)cgl_page_nav_reset(n, &a->base);
+    tp_tick(n, 0u); /* the reset takes effect at the frame boundary */
+}
+
+/** Leave the top page and let the pop finish, so the next sub-test starts clean. */
+static void nav_pop_settle(cgl_page_nav_t *n)
+{
+    (void)cgl_page_nav_back(n);
+    tp_settle(n);
+}
+
+static void test_trans_spec(void)
+{
+    static cgl_page_nav_t nav;
+    static tpage_t a_page;
+    static tpage_t b_page;
+    static tpage_t c_page;
+    static tpage_t d_page;
+    cgl_rect_t area = cgl_rect(0, 0, (CGL_CFG_SCREEN_W - 1), (CGL_CFG_SCREEN_H - 1));
+    cgl_page_trans_spec_t spec;
+    int i;
+
+    (void)printf("\n== M) Composed transitions: a descriptor, and the fade channel ==\n");
+
+    nav_home(&nav, &a_page, area);
+    CHECK(cgl_page_nav_depth(&nav) == 1u, "the root page is installed (depth 1)");
+
+    /* --- 1) the spec's own duration and curve beat the type table -------- */
+    spec.trans = (uint8_t)CGL_TRANS_SLIDE_LEFT;
+    spec.fade = (uint8_t)CGL_FADE_NONE;
+    spec.ease = (uint8_t)CGL_EASE_LINEAR;
+    spec.dur_ms = 256u;
+    tp_init(&b_page, "B", true);
+    CHECK(cgl_page_nav_request_spec(&nav, CGL_NAV_PUSH, &b_page.base, &spec, NULL) == true,
+          "a spec request is accepted");
+    tp_tick(&nav, 16u); /* commit, and the first 16 ms of the transition */
+
+    CHECK(nav.trans.active, "the transition is running");
+    CHECK(nav.trans.trans == (uint8_t)CGL_TRANS_SLIDE_LEFT,
+          "the descriptor's motion is used instead of the PUSH default (GENIE_IN), got %u",
+          (unsigned)nav.trans.trans);
+    CHECK(nav.trans.fade == (uint8_t)CGL_FADE_NONE, "and its fade channel is off");
+    CHECK(cgl_page_nav_duration(&nav, CGL_TRANS_SLIDE_LEFT) == (uint32_t)CGL_CFG_TRANSITION_MS,
+          "the type table is untouched: a descriptor is a preference for one call, not a global change");
+
+    /* 256 ms LINEAR: eight frames of 16 ms land exactly on p = 128. */
+    for (i = 0; i < 7; i++)
+    {
+        tp_tick(&nav, 16u);
+    }
+    CHECK(cgl_anim_value(&nav.trans.anim) == 128, "256 ms LINEAR at 128 ms is p = 128, got %d",
+          (int)cgl_anim_value(&nav.trans.anim));
+    CHECK(nav.trans.fade_q8 == 0u, "with the channel off the mask is not drawn at all");
+    tp_settle(&nav);
+    CHECK(cgl_page_nav_depth(&nav) == 2u, "the push completed");
+    nav_pop_settle(&nav);
+    CHECK(cgl_page_nav_depth(&nav) == 1u, "back to the root page (so the next sub-test starts clean)");
+
+    /* --- 2) the fade channel composes with the motion -------------------- */
+    spec.trans = (uint8_t)CGL_TRANS_SLIDE_LEFT;
+    spec.fade = (uint8_t)CGL_FADE_THROUGH;
+    spec.ease = (uint8_t)CGL_EASE_LINEAR;
+    spec.dur_ms = 256u;
+    tp_init(&c_page, "C", true);
+    (void)cgl_page_nav_request_spec(&nav, CGL_NAV_PUSH, &c_page.base, &spec, NULL);
+    tp_tick(&nav, 16u);
+    CHECK(nav.trans.trans == (uint8_t)CGL_TRANS_SLIDE_LEFT,
+          "the motion is still the slide (the channel does not replace it)");
+    CHECK(nav.trans.fade == (uint8_t)CGL_FADE_THROUGH, "and the channel is on");
+
+    for (i = 0; i < 3; i++)
+    {
+        tp_tick(&nav, 16u); /* p = 64 */
+    }
+    CHECK(nav.trans.fade_q8 == 128u, "at p = 64 the mask is half opaque, got %u", (unsigned)nav.trans.fade_q8);
+    CHECK((c_page.base.root->flags & CGL_WF_VISIBLE) == 0u,
+          "first half: the arriving page is not drawn (it is only the background blending in)");
+    CHECK(c_page.base.root->offset.x != 0, "...but it is already being *moved* by the slide: offset %d",
+          (int)c_page.base.root->offset.x);
+
+    for (i = 0; i < 4; i++)
+    {
+        tp_tick(&nav, 16u); /* p = 128 */
+    }
+    CHECK(cgl_anim_value(&nav.trans.anim) == 128, "p = 128 (the midpoint)");
+    CHECK(nav.trans.fade_q8 == 256u,
+          "the mask is fully opaque exactly at the midpoint -- the page swap happens where nothing can be seen");
+    CHECK((c_page.base.root->flags & CGL_WF_VISIBLE) != 0u, "second half: the arriving page is the one drawn now");
+    tp_settle(&nav);
+    nav_pop_settle(&nav);
+    CHECK(cgl_page_nav_depth(&nav) == 1u, "back to the page below");
+
+    /* --- 3) CGL_TRANS_FADE is the channel with no motion (unchanged) ------ */
+    spec.trans = (uint8_t)CGL_TRANS_FADE;
+    spec.fade = (uint8_t)CGL_FADE_NONE; /* the class *is* the channel: this cannot turn it off */
+    spec.ease = (uint8_t)CGL_EASE_LINEAR;
+    spec.dur_ms = 256u;
+    tp_init(&d_page, "D", true);
+    (void)cgl_page_nav_request_spec(&nav, CGL_NAV_PUSH, &d_page.base, &spec, NULL);
+    tp_tick(&nav, 16u);
+    CHECK(nav.trans.fade == (uint8_t)CGL_FADE_THROUGH,
+          "declaring the FADE class implies the channel (a spec cannot switch it off)");
+    for (i = 0; i < 7; i++)
+    {
+        tp_tick(&nav, 16u);
+    }
+    CHECK(nav.trans.fade_q8 == 256u, "and it ramps to full opacity at the midpoint, as it always did");
+    CHECK(d_page.base.root->offset.x == 0,
+          "with no motion, nothing is displaced (the old FADE branch is now just the channel)");
+    tp_settle(&nav);
+    nav_pop_settle(&nav);
+    CHECK(cgl_page_nav_depth(&nav) == 1u, "and the fade push is undone again");
+
+    /* --- 4) the page's own declaration still outranks the descriptor ----- */
+    tp_init(&b_page, "B2", true);
+    cgl_page_set_trans_enter(&b_page.base, CGL_TRANS_COVER_UP, CGL_EASE_LINEAR, 96u);
+    spec.trans = (uint8_t)CGL_TRANS_SLIDE_LEFT;
+    spec.fade = (uint8_t)CGL_FADE_NONE;
+    spec.ease = (uint8_t)CGL_PAGE_FX_KEEP_EASE;
+    spec.dur_ms = (uint16_t)CGL_PAGE_FX_KEEP_MS;
+    (void)cgl_page_nav_request_spec(&nav, CGL_NAV_PUSH, &b_page.base, &spec, NULL);
+    tp_tick(&nav, 16u);
+    CHECK(nav.trans.trans == (uint8_t)CGL_TRANS_COVER_UP,
+          "the page that moves decides: its declaration beats the caller's descriptor, got %u",
+          (unsigned)nav.trans.trans);
+    CHECK(nav.trans.anim.dur_ms == 96u, "...including the duration it declared (%u ms)",
+          (unsigned)nav.trans.anim.dur_ms);
+    tp_settle(&nav);
+    nav_pop_settle(&nav);
+
+    /* --- 5) a descriptor is raw bytes: nonsense is degraded, not obeyed -- */
+    tp_init(&c_page, "C2", true);
+    spec.trans = 200u; /* out of range */
+    spec.fade = 99u;   /* out of range */
+    spec.ease = 200u;  /* out of range */
+    spec.dur_ms = 64u;
+    (void)cgl_page_nav_request_spec(&nav, CGL_NAV_PUSH, &c_page.base, &spec, NULL);
+    tp_tick(&nav, 16u);
+    CHECK(nav.trans.trans == (uint8_t)CGL_TRANS_GENIE_IN,
+          "an out-of-range type degrades to 'not declared' -> the per-action default, got %u",
+          (unsigned)nav.trans.trans);
+    CHECK(nav.trans.fade == (uint8_t)CGL_FADE_NONE, "an out-of-range fade degrades to 'off'");
+    CHECK(nav.trans.anim.ease == (uint8_t)CGL_EASE_LINEAR,
+          "an out-of-range curve is clamped to LINEAR (like every other curve setter)");
+    tp_settle(&nav);
+    nav_pop_settle(&nav);
+    CHECK(cgl_page_nav_depth(&nav) == 1u, "clean again");
+
+    /* --- 6) a NULL descriptor is the plain request ----------------------- */
+    tp_init(&b_page, "B3", true);
+    (void)cgl_page_nav_request_spec(&nav, CGL_NAV_PUSH, &b_page.base, NULL, NULL);
+    tp_tick(&nav, 16u);
+    CHECK(nav.trans.trans == (uint8_t)CGL_TRANS_GENIE_IN, "a NULL descriptor behaves like CGL_TRANS_AUTO");
+    tp_settle(&nav);
+
+    (void)printf("  descriptor (motion + fade + curve + ms) honoured, the page still wins, the channel composes\n");
+}
+
+/* --------------------------------------------------------------------------
+ * N) Reversing a transition in flight
+ *
+ * The property is not "input is accepted during a transition" -- it is that the
+ * **one** event which undoes the transition that is running is accepted, and that
+ * everything else stays locked. Three things have to hold, and each is asserted:
+ *   - the geometry is continuous at the flip (the same progress, the same function);
+ *   - the navigation is *undone*, not completed -- stack, lifecycle and the
+ *     destroy/create contract all come back to where they were;
+ *   - `transitions` does not count it; `reversals` does.
+ * ------------------------------------------------------------------------ */
+
+static void test_reverse(void)
+{
+    static cgl_page_nav_t nav;
+    static tpage_t a_page;
+    static tpage_t b_page;
+    static tpage_t c_page;
+    static tpage_t d_page;
+    cgl_rect_t area = cgl_rect(0, 0, (CGL_CFG_SCREEN_W - 1), (CGL_CFG_SCREEN_H - 1));
+    cgl_page_trans_spec_t spec;
+    cgl_event_t back = tp_ev(CGL_EV_BACK, 0u);
+    cgl_event_t down = tp_ev(CGL_EV_KEY_DOWN, 0u);
+    int16_t x_before;
+    int16_t x_after;
+    int i;
+
+    (void)printf("\n== N) Reversing a transition in flight ==\n");
+
+    /* --- 1) a BACK during a PUSH reverses it ----------------------------- */
+    nav_home(&nav, &a_page, area);
+    spec.trans = (uint8_t)CGL_TRANS_SLIDE_LEFT;
+    spec.fade = (uint8_t)CGL_FADE_NONE;
+    spec.ease = (uint8_t)CGL_EASE_LINEAR;
+    spec.dur_ms = 320u;
+    tp_init(&b_page, "B", true);
+    log_reset();
+    (void)cgl_page_nav_request_spec(&nav, CGL_NAV_PUSH, &b_page.base, &spec, NULL);
+    tp_tick(&nav, 16u);
+    for (i = 0; i < 7; i++)
+    {
+        tp_tick(&nav, 16u); /* p = 128, half way */
+    }
+    CHECK(cgl_page_nav_busy(&nav), "the push is still running");
+    CHECK(cgl_page_nav_depth(&nav) == 2u, "and B is already on the stack (a push commits immediately)");
+
+    x_before = b_page.base.root->offset.x;
+    CHECK(cgl_page_nav_event(&nav, &back) == true,
+          "a BACK during a PUSH is accepted -- the one hole in the input lock");
+    CHECK(cgl_page_nav_event(&nav, &down) == false, "any other event during a transition is still dropped");
+    CHECK(cgl_page_nav_pending(&nav), "and the BACK is registered, to be committed at the frame boundary");
+
+    log_reset();
+    tp_tick(&nav, 16u); /* the boundary: the request is turned into a reversal */
+    CHECK(nav.trans.reversed, "the running push was reversed in flight instead of being completed");
+    CHECK(cgl_page_nav_reversals(&nav) == 0u,
+          "the counter moves when the reverse *finishes*, not when it starts");
+    CHECK(cgl_page_nav_depth(&nav) == 2u,
+          "the stack is not touched yet: a reversal is an animation, not an instant undo");
+    CHECK(!log_has("destroy:B"), "nothing was destroyed at the flip");
+    x_after = b_page.base.root->offset.x;
+    CHECK(b_page.base.root->parent != NULL, "the page that was arriving is still attached -- it is playing backwards");
+    CHECK(x_after > x_before,
+          "the geometry turned around: B is going back out the way it came (%d -> %d)",
+          (int)x_before, (int)x_after);
+    CHECK(x_after < (int16_t)CGL_CFG_SCREEN_W,
+          "...and did not jump to the far end of the slide (%d)", (int)x_after);
+
+    tp_settle(&nav);
+    CHECK(cgl_page_nav_busy(&nav) == false, "the reverse finished");
+    CHECK(cgl_page_nav_depth(&nav) == 1u, "and the navigation was UNDONE: back to depth 1");
+    CHECK(cgl_page_nav_top(&nav) == &a_page.base, "with the original page on top");
+    CHECK(!cgl_page_is_created(&b_page.base), "the page that never arrived was destroyed again (on_destroy ran)");
+    CHECK(log_has("exit:B") && log_has("destroy:B"), "its lifecycle is the mirror of a POP: exit, then destroy");
+    CHECK(log_has("resume:A"), "and the page below was resumed");
+    CHECK(cgl_page_nav_transitions(&nav) == 0u,
+          "the reversal did NOT count as a completed transition (%u)", (unsigned)cgl_page_nav_transitions(&nav));
+    CHECK(cgl_page_nav_reversals(&nav) == 1u, "the reversal counter is the one that moved");
+    CHECK(a_page.base.root->offset.x == 0, "and the page below is back at its home position");
+
+    /* B must be re-usable: that is the point of destroy -> create over the same
+       static storage. */
+    CHECK(cgl_page_nav_push(&nav, &b_page.base) == true, "the same page object can be pushed again after a reversal");
+    tp_settle(&nav);
+    CHECK(cgl_page_nav_depth(&nav) == 2u, "and it enters normally this time");
+
+    /* --- 2) a BACK during a POP is NOT accepted -------------------------- */
+    spec.trans = (uint8_t)CGL_TRANS_SLIDE_RIGHT;
+    spec.dur_ms = 320u;
+    (void)cgl_page_nav_request_spec(&nav, CGL_NAV_POP, NULL, &spec, NULL);
+    tp_tick(&nav, 16u);
+    for (i = 0; i < 7; i++)
+    {
+        tp_tick(&nav, 16u);
+    }
+    CHECK(cgl_page_nav_busy(&nav), "a pop is running");
+    CHECK(cgl_page_nav_event(&nav, &back) == false,
+          "a BACK during a POP is still refused: undoing it would mean re-entering a destroyed page");
+    CHECK(!cgl_page_nav_pending(&nav), "so nothing was registered");
+    tp_settle(&nav);
+    CHECK(cgl_page_nav_depth(&nav) == 1u, "the pop completed normally");
+
+    /* --- 3) the reverse of a POP is a PUSH of the page it is removing ---- */
+    tp_init(&b_page, "B4", true);
+    (void)cgl_page_nav_push(&nav, &b_page.base);
+    tp_settle(&nav);
+    CHECK(cgl_page_nav_depth(&nav) == 2u, "B4 pushed");
+    spec.trans = (uint8_t)CGL_TRANS_SLIDE_RIGHT;
+    spec.dur_ms = 320u;
+    (void)cgl_page_nav_request_spec(&nav, CGL_NAV_POP, NULL, &spec, NULL);
+    tp_tick(&nav, 16u);
+    for (i = 0; i < 7; i++)
+    {
+        tp_tick(&nav, 16u);
+    }
+    CHECK(cgl_page_nav_depth(&nav) == 1u, "the pop committed: B4 is off the stack but not yet destroyed");
+    CHECK(cgl_page_is_created(&b_page.base), "...and still alive -- which is exactly why it can be reversed");
+    CHECK(cgl_page_nav_push(&nav, &b_page.base) == true, "pushing the page that is on its way out is the reverse of that pop");
+    log_reset();
+    tp_tick(&nav, 16u);
+    CHECK(nav.trans.reversed, "so it is handled as a reversal too");
+    tp_settle(&nav);
+    CHECK(cgl_page_nav_depth(&nav) == 2u, "and the pop is undone: the page is back on top");
+    CHECK(cgl_page_nav_top(&nav) == &b_page.base, "top page restored");
+    CHECK(!log_has("destroy:B4"), "it was never destroyed along the way");
+    CHECK(cgl_page_nav_reversals(&nav) == 2u, "second reversal counted");
+
+    /* --- 4) a request that is NOT the reverse keeps the old behaviour ---- */
+    spec.trans = (uint8_t)CGL_TRANS_SLIDE_LEFT;
+    spec.dur_ms = 320u;
+    tp_init(&c_page, "C", true);
+    (void)cgl_page_nav_request_spec(&nav, CGL_NAV_PUSH, &c_page.base, &spec, NULL);
+    tp_tick(&nav, 16u);
+    for (i = 0; i < 4; i++)
+    {
+        tp_tick(&nav, 16u);
+    }
+    tp_init(&d_page, "D", true);
+    CHECK(cgl_page_nav_push(&nav, &d_page.base) == true,
+          "an unrelated request during a transition is still accepted");
+    tp_tick(&nav, 16u);
+    CHECK(!nav.trans.reversed, "it is not a reversal (different page pair)");
+    CHECK(cgl_page_nav_top(&nav) == &d_page.base, "the old transition was finished immediately and the new one applied");
+    CHECK(cgl_page_nav_depth(&nav) == 4u,
+          "depth 4 (the stack limit): the push of C completed and D landed on top, got %u",
+          (unsigned)cgl_page_nav_depth(&nav));
+    tp_settle(&nav);
+
+    (void)printf("  BACK mid-PUSH reverses in place (geometry continuous, navigation undone); other input stays locked\n");
+}
+
+/* --------------------------------------------------------------------------
  * L) Registering pages: one context, one call, one table
  *
  * The uniform "adding a page" story (see cgl_page_ctx_t in cgl_page.h). What is
@@ -2479,6 +2830,8 @@ int main(void)
     test_transition_duration();
     test_transition_ease();
     test_page_transition();
+    test_trans_spec();
+    test_reverse();
     test_page_register();
 
     if (s_fails == 0)

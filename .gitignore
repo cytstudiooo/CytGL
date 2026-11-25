@@ -34,6 +34,28 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
+# ---------------------------------------------------------------------------
+# Internal development tooling.
+#
+# These are NOT part of the published library: they are one-off migration and
+# verification scripts used while turning the original application project into
+# CytGL. Several of them hardcode the maintainer's local Windows paths, and none
+# of them are useful to a consumer of the library.
+#
+#   migrate_from_smash.py      one-off: renames/re-lays-out the original project
+#   fix_doc_links.py           one-off: repairs cross-references after that move
+#   verify_code_integrity.py   maintainer check: proves only comments changed
+#   verify_firmware_build.ps1  maintainer check: CLI build of the demo firmware
+#
+# Kept on disk for maintenance; simply not published.
+# ---------------------------------------------------------------------------
+tools/migrate_from_smash.py
+tools/fix_doc_links.py
+tools/verify_code_integrity.py
+tools/verify_firmware_build.ps1
+
 # Migration scratch directories
 _tr_baseline/
 _cgl_snapshot/
+
+*.cytstudio.settings/

@@ -58,6 +58,12 @@ struct app_page_bullet;
 struct app_page_info;
 struct app_page_menu;
 struct app_page_clock;
+struct app_page_flipclock;
+struct app_page_gallery;
+struct app_page_fx;
+struct app_page_rigid;
+struct app_page_showcase;
+struct app_page_image;
 
 /**
  * The application's page links. One static instance, filled once before the pages
@@ -74,6 +80,31 @@ typedef struct
         build -- but it is a link like any other, so a host test that does not build
         the page gets a "selectable but dead" menu item instead of a crash. */
     struct app_page_clock *clock;
+    /** The split-flap clock page, or NULL when this build does not contain it
+        (`APP_FX_FLIPCLOCK 0`, see app_fx_config.h -- the G431 demo leaves it out
+        and the H563 one builds it). A link like any other, so a build without the
+        page needs no other change than this pointer being NULL ... except that the
+        menu also removes the *row*, because a menu entry that opens nothing is
+        worse than a shorter menu. */
+    struct app_page_flipclock *flip;
+    /** The three showcase pages (the gallery, the particle/gesture page and the
+        rigid-body page), or all NULL when this build does not contain them
+        (`APP_FX_SHOWCASE 0`, see app_fx_config.h -- the G431 demo leaves them out,
+        the H563 one builds them). They are links like any other, so a build without
+        them needs no other change than these pointers being NULL ... except that the
+        menu also removes *their rows*, because a menu entry that opens nothing is
+        worse than a shorter menu. */
+    struct app_page_gallery *gallery;
+    struct app_page_fx *fx;
+    struct app_page_rigid *rigid;
+    /** The showcase **submenu** -- the one row the main menu could afford, and the
+        page that launches the three above. NULL in a build without them. */
+    struct app_page_showcase *showcase;
+    /** The image page (`APP_FX_IMAGE 0`, see app_fx_config.h -- the G431 demo leaves
+        it out because its 49 800 B of baked assets do not fit beside that build's
+        text in 128 KB of flash, the H563 one builds it). A link like any other, so a
+        build without the page needs no change beyond this pointer being NULL. */
+    struct app_page_image *image;
 } app_links_t;
 
 /** The links a page was registered with (`ctx->app`), or NULL when it was not

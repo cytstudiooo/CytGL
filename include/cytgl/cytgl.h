@@ -10,12 +10,19 @@
   *
   *      cgl_types.h      Basic types: RGB565 colors, points, rectangles, input events
   *      cgl_math.h       Integer trigonometry, polar maps, fixed-point helpers
-  *      cgl_canvas.h     Band canvas + software rasteriser (including warp)
-  *      cgl_font.h       Dot-matrix fonts and text rendering
-  *      cgl_widget.h     Retained-mode widget tree
-  *      cgl_panel.h      Built-in widget: background / border container
-  *      cgl_label.h      Built-in widget: text label
-  *      cgl_bar.h        Built-in widget: progress / level bar
+ *      cgl_canvas.h     Band canvas + software rasteriser (including warp)
+ *      cgl_font.h       Dot-matrix fonts and text rendering
+ *      cgl_widget.h     Retained-mode widget tree
+ *      cgl_gradient.h   Integer colour ramps: linear + radial, multi-stop
+ *      cgl_blur.h       Soft edges, drop shadows and in-band box blur (frost)
+ *      cgl_layout.h     One-shot frame layout (stack + grid)
+ *      cgl_panel.h      Built-in widget: background / border container
+ *      cgl_label.h      Built-in widget: text label
+ *      cgl_bar.h        Built-in widget: progress / level bar
+ *      cgl_button.h     Built-in widget: push button (the first one that takes input)
+ *      cgl_slider.h     Built-in widget: draggable slider
+ *      cgl_toggle.h     Built-in widget: animated on/off switch
+ *      cgl_touch.h      Single-finger gesture recogniser (tap / long press / drag / swipe)
   *      cgl_arc.h        Radial toolkit: shaded surfaces, tapered needles, ring gauge
   *      cgl_watch.h      Built-in widget: an analog watch face (needs cgl_arc)
   *      cgl_display.h    Display device abstraction + band presenter pipeline
@@ -56,17 +63,26 @@ extern "C" {
 #include <cytgl/cytgl_config.h>
 #include <cytgl/cgl_types.h>
 #include <cytgl/cgl_canvas.h>
+#include <cytgl/cgl_gradient.h>
+#include <cytgl/cgl_blur.h>
 #include <cytgl/cgl_font.h>
 #include <cytgl/cgl_widget.h>
+#include <cytgl/cgl_layout.h>
 #include <cytgl/cgl_panel.h>
 #include <cytgl/cgl_label.h>
 #include <cytgl/cgl_bar.h>
+#include <cytgl/cgl_button.h>
+#include <cytgl/cgl_slider.h>
+#include <cytgl/cgl_toggle.h>
+#include <cytgl/cgl_icon.h>
+#include <cytgl/cgl_list.h>
 #include <cytgl/cgl_arc.h>
 #include <cytgl/cgl_watch.h>
 #include <cytgl/cgl_display.h>
 #include <cytgl/cgl_time.h>
 #include <cytgl/cgl_anim.h>
 #include <cytgl/cgl_page.h>
+#include <cytgl/cgl_touch.h>
 #include <cytgl/cgl_screen.h>
 #include <cytgl/cgl_port.h>
 

@@ -47,6 +47,14 @@ Reading conventions:
 18. Build, Test, and Tools
 19. Complete Example: A Runnable Application Skeleton
 20. Troubleshooting Quick Reference
+21. Colour Ramps, One-Shot Layout, and the Push Button
+22. Gestures, and the Widgets That Need Them
+23. Soft Edges, Shadows, and the In-Band Blur
+24. Programmable Particles: The Screen-Space Emitter
+25. Physics Extensions: A World Clock and Distance Constraints
+26. Static Capsules: Walls That Never Enter the Broad Phase
+27. Icons and Lists: The Last Two Widgets
+28. Composed Transitions, Mid-Flight Reversal, the Showcase Pages, and a Frame-Budget Measurement
 Appendix A Public Header and Responsibility Index
 Appendix B Compile-Time Configuration Macro Index
 Appendix C Observable Counter Index
@@ -110,17 +118,24 @@ include/cytgl/          Framework public API (the externally delivered artifact)
   cgl_types.h           RGB565 color, point, rectangle, input event
   cgl_math.h            Integer trigonometry and fixed-point helpers
   cgl_canvas.h          Band canvas + software rasterization (including warp)
+  cgl_gradient.h        Integer colour ramps: linear + radial, multi-stop
+  cgl_blur.h            Soft edges, drop shadows, in-band box blur (frost)
   cgl_font.h            Bitmap font
   cgl_widget.h          Retained-mode widget tree
+  cgl_layout.h          One-shot frame layout (stack + grid)
   cgl_panel.h           Built-in widget: background/border container
   cgl_label.h           Built-in widget: text label
   cgl_bar.h             Built-in widget: progress/level bar
+  cgl_button.h          Built-in widget: push button (the first one that takes input)
+  cgl_slider.h          Built-in widget: draggable slider
+  cgl_toggle.h          Built-in widget: animated on/off switch
   cgl_arc.h             Radial toolbox: shaded face, tapered pointer, ring gauge
   cgl_watch.h           Built-in widget: analog watch (depends on cgl_arc)
   cgl_display.h         Display driver vtable + band presentation pipeline
   cgl_time.h            The single clock
   cgl_anim.h            Integer tweening + Q8 easing curves
   cgl_page.h            Page object, navigation stack, transitions
+  cgl_touch.h           Single-finger gesture recogniser (tap/long press/drag/swipe)
   cgl_screen.h          Display + clock + pages + input = one frame
   cgl_port.h            Porting contract (the part the user must implement)
 
@@ -141,7 +156,7 @@ src/port/               Porting glue layer (contains no hardware code, contains 
 src/ext/                Engine implementations of the optional extension module (never enter libcytgl.a)
 
 tests/                  Host (PC) regression tests, asserting per pixel against the real framework code
-tools/                  Resource generation and inspection tools (glyphs, logo, particle tables, snapshot viewer)
+tools/                  Resource generation and inspection tools (glyphs, logo, particle tables, snapshot viewer, GIF encoder + pipeline)
 examples/               Complete application examples: two STM32 board projects + shared application code
 ```
 
@@ -548,6 +563,8 @@ Two rules keep input handling simple:
 
 The reference example shows how a single key is handled: one long press is translated into `CGL_EV_KEY_LONG` immediately followed by a `CGL_EV_BACK`, so that "long press to go back" does not need to be implemented by every page individually.
 
+Touch needs one more step than keys, because a finger motion is not an event: `cgl_touch` (chapter 22.1) turns the `CGL_EV_TOUCH_*` stream into tap / long press / drag / swipe. It is a pure observer -- feeding it an event does not consume it -- so the page feeds it **and** dispatches the same event into the widget tree, which is what lets one page own a slider and navigate on swipes at the same time.
+
 ### 4.6 Framework-Side Instance and API
 
 ```c
@@ -697,7 +714,25 @@ All switches live in `include/cytgl/cytgl_config.h`, and nearly all of them are 
 | Macro | Default | Effect |
 |---|---|---|
 | `CGL_CFG_LABEL_MAX_TEXT` | 32 | Static text buffer of each `cgl_label_t` (including the terminating `\0`) |
+| `CGL_CFG_BUTTON_MAX_TEXT` | 16 | Static caption buffer of each `cgl_button_t` (including the terminating `\0`). Deliberately shorter than a label's: a button caption is "OK" or "Back", and a page usually owns four or five buttons, so the 16 B saved per button is paid back four times over |
+| `CGL_CFG_GRADIENT_STOPS` | 4 | Colour stops in one `cgl_gradient_t`. The stop table is an array **inside** the descriptor, so this is a per-ramp Flash cost (2 + 4x4 = 18 B) and no RAM at all; exceeding it is rejected and counted in `cgl_gradient_stops_dropped()` |
+| `CGL_CFG_GRADIENT_DITHER` | 1 | The 4x4 ordered dither of the gradient fills (see 21.1 "Banding, and the ordered dither"). 16 B of flash, 0 B of RAM; at 0 the threshold is always 0, which is **exactly the truncation this file had before the dither**, not a different rounding |
+| `CGL_CFG_BLUR_MAX_RADIUS` | 16 | Largest radius `cgl_canvas_box_blur()` accepts. The sliding window of one pass is a stack array of that many pixels (`2 x 16 + 1 = 33` colours = 66 B, transient, one row at a time), so the limit is physical rather than stylistic; a larger request is rejected and counted in `cgl_blur_rejected()` instead of being clamped, because a blur that quietly came out sharper than asked for is indistinguishable from "the parameter does nothing". The **soft shapes are not limited by it**: their feather is an analytic ramp, so it costs O(1) per pixel and may be as wide as the shape |
+| `CGL_CFG_BLUR_PASSES` | 3 | Box passes per direction in `cgl_canvas_box_blur()`: one is a true box filter (a trapezoid profile with visible corners), three approximate a Gaussian closely enough that the difference is invisible on a 5-6-5 panel. Cost is linear in this number |
 | `CGL_CFG_WIDGET_MAX_CHILDREN` | 16 | Upper limit on the **direct** children of a single widget. The limit is enforced: when it is exceeded, `cgl_widget_add_child()` returns false and the event is counted in `cgl_widget_children_dropped()`. It consumes no extra RAM (the child list is counted by traversal at build time) |
+
+**Input and Gestures**
+
+| Macro | Default | Effect |
+|---|---|---|
+| `CGL_CFG_TOUCH_SLOP_PX` | 6 | Movement that turns a press into a drag. Deliberately more than 1 px: a finger never holds still, and a slop of 1 makes every tap a micro-drag that never fires |
+
+| `CGL_CFG_TOUCH_SWIPE_MIN_PX` | 30 | Minimum dominant-axis displacement for a swipe |
+| `CGL_CFG_TOUCH_SWIPE_MIN_SPEED_PX_S` | 500 | Minimum average speed (pixels per second) for a swipe. Distance alone would call "drag a slider 200 px over a second" a swipe |
+| `CGL_CFG_TOUCH_LONG_MS` | 600 | Long-press threshold. The value the mobile world settled on, so "long press to go back" feels the same here as on the phone in the user's other hand |
+| `CGL_CFG_TOGGLE_MS` | 160 | Travel time of a `cgl_toggle`'s knob. Short on purpose: a switch is a direct-manipulation control, and anything past ~200 ms reads as lag rather than animation |
+| `CGL_CFG_ICON_MAX_SCALE` | 8 | Largest whole-number upscale `cgl_icon` will apply to a mask. Caps the **work** (one filled square per set bit, so `scale^2`), not the RAM; an out-of-range value is refused and counted rather than clamped |
+| `CGL_CFG_LIST_BAR_W` | 3 | Thickness of a `cgl_list`'s scrollbar, reserved inside the frame's right edge. It is a layout number, not decoration: rows are inset by it when it is shown, and a list too narrow for the bar plus one glyph hides the bar instead of overlapping the text |
 
 **Radial Module Switches**
 
@@ -1483,7 +1518,7 @@ typedef struct { int16_t r_base, r_tip; uint8_t w_base, w_tip; cgl_color_t color
 
 ### 10.6 Other Widget Modules
 
-`cgl_panel`, `cgl_label`, `cgl_bar`, `cgl_arc`, and `cgl_watch` all follow the same pattern: a struct whose first member is `cgl_widget_t`, plus a vtable written with designated initializers, plus setters that mark damage only when the pixels really change. When adding a widget, use `cgl_panel.c` (the simplest) and `cgl_bar.c` (with tweening, configurable geometry, and its own failure counter) as references.
+`cgl_panel`, `cgl_label`, `cgl_bar`, `cgl_button`, `cgl_slider`, `cgl_toggle`, `cgl_icon`, `cgl_list` (chapter 27), `cgl_shadow` (chapter 23.4), `cgl_arc`, and `cgl_watch` all follow the same pattern: a struct whose first member is `cgl_widget_t`, plus a vtable written with designated initializers, plus setters that mark damage only when the pixels really change. When adding a widget, use `cgl_panel.c` (the simplest) and `cgl_bar.c` (with tweening, configurable geometry, and its own failure counter) as references -- and `cgl_button.c` (chapter 21.3) when the widget has to take input, because that is where the two input doors and the "consume only what you really handled" rule are spelled out.
 
 ---
 
@@ -2032,7 +2067,7 @@ cgl_ext_basis.h      the Q12.4 convention and the force-inline macros shared by 
 
 The dependency is **one-way**: `cgl_iso2d.h` contains no type, flag, or macro of `cgl_phys2d`; what it sorts is **positions** (through an accessor in `cgl_iso2d_src_t`). The bridge is the only place where the two layers meet, and therefore the only file permitted to include both.
 
-The module contains three effects, each separated in the same way into a lower and an upper half (engine below, drawer above):
+The module contains these effects, each separated in the same way into a lower and an upper half (engine below, drawer above):
 
 | Effect | Engine (framework-independent) | Drawer (knows the canvas) |
 |---|---|---|
@@ -2040,6 +2075,7 @@ The module contains three effects, each separated in the same way into a lower a
 | Particle cloud (bullet time) | `cgl_particles.[ch]`, `cgl_particles_tables.[ch]`, `cgl_particles_config.h` | `cgl_particles_view.[ch]` |
 | Shatter scene | `cgl_debris.[ch]`, `cgl_debris_config.h` | `cgl_debris_view.[ch]` |
 | Gravity ball | `cgl_bounce.[ch]`, `cgl_bounce_config.h` | `cgl_bounce_view.[ch]` (with a standalone ball widget) |
+| Programmable particle emitter | `cgl_emitter.[ch]`, `cgl_emitter_config.h` | `cgl_emitter_view.[ch]` |
 
 The **engine** includes only `<stdint.h>` / `<stdbool.h>` / `<stddef.h>`; the **drawer** is the only file that includes `<cytgl/cgl_canvas.h>`. This one-way rule is written into the build scripts as well: drawer source files are added only when the framework target exists in the build graph.
 
@@ -2095,9 +2131,21 @@ typedef struct {
     uint16_t count;           /* number of bodies added (0..capacity)  */
     uint16_t active;          /* number of bodies still inside the simulation domain */
     uint16_t active_dynamic;  /* of those, the number that are not kinematic */
-    uint32_t step;            /* number of steps simulated            */
+    uint32_t step;            /* simulation sub-steps actually run (the depth sort's stamp) */
+#if CGL_PHYS2D_MAX_SPRINGS > 0
+    cgl_phys2d_spring_t spring[CGL_PHYS2D_MAX_SPRINGS];  /* the constraint pool */
+    uint16_t spring_count;    /* live constraint slots */
+#endif
+#if CGL_PHYS2D_MAX_CAPSULES > 0
+    cgl_phys2d_capsule_t capsule[CGL_PHYS2D_MAX_CAPSULES]; /* the barrier pool */
+    uint16_t capsule_count;   /* live barrier slots */
+#endif
+    uint16_t time_scale;      /* Q8: 0 = frozen, CGL_PHYS2D_TIME_ONE = real time (chapter 25) */
+    uint16_t time_accum;      /* Q8 sub-step remainder, always < CGL_PHYS2D_TIME_ONE */
 } cgl_phys2d_t;
 ```
+
+Two of those members deserve a note before their chapter: `step` counts **sub-steps that actually ran** (not calls), because `cgl_iso2d` uses it as the identity of the position set and a world at time scale 0 must therefore not re-sort; and the two optional pools are **absent** unless `CGL_PHYS2D_MAX_SPRINGS` / `CGL_PHYS2D_MAX_CAPSULES` are non-zero (both default to 0), because the reference application's world lives inside a union arm whose total the linker has to find -- see sections 25.6 and 26.5.
 
 The arrays are **public members** (this is not an opaque type); the examples and the tests index `world.body[i]` directly.
 
@@ -2112,17 +2160,66 @@ typedef struct {
 #define CGL_PHYS2D_STORAGE_BYTES(cap) /* byte count of pool + next + cell_head */
 ```
 
+A distance constraint is a *pair*, so it is deliberately neither a body flag nor a part of the body record: the world already has the two things a pair needs (a pool with stable indices, and a positional correction that knows what a kinematic body is), and all that is missing is the list of pairs.
+
+```c
+#define CGL_PHYS2D_SPRING_RIGID 0x01u   /* solve the length positionally instead of applying a force */
+
+typedef struct {
+    int16_t a, b;      /* body indices; a < 0 marks a free slot */
+    int16_t rest;      /* rest length, Q12.4 (>= 0)             */
+    uint16_t k_q8;     /* soft stiffness, Q8/step: 256 = 1.0. 0 = inert */
+    uint8_t damp_q8;   /* soft damping, Q8: fraction of the relative normal speed
+                          removed per step. 0 = rings forever, 255 = dead in one step */
+    uint8_t flags;     /* CGL_PHYS2D_SPRING_RIGID */
+} cgl_phys2d_spring_t;                                                     /* 10 bytes */
+```
+
+| API | Semantics |
+|---|---|
+| `int cgl_phys2d_spring_add(cgl_phys2d_t *w, const cgl_phys2d_spring_t *s)` | Adds one constraint, returns its slot, or **-1** when the request is refused (full pool, no pool in this build, `a == b`, `rest < 0`, or an index past `w->count`). Refusals are **counted** |
+| `bool cgl_phys2d_spring_set(w, i, s)` / `bool cgl_phys2d_spring_remove(w, i)` | Rewrite a slot in place (same validation) / free one. Removing an empty slot is `false` and is *not* a refusal |
+| `uint16_t cgl_phys2d_spring_count(w)` / `const cgl_phys2d_spring_t *cgl_phys2d_spring_at(w, i)` | Live slots / one slot (`NULL` for a free or out-of-range one) |
+| `uint32_t cgl_phys2d_spring_rejected(void)` | Cumulative refused `_add()` / `_set()` calls; normally 0 |
+| `void cgl_phys2d_set_time_scale(w, q8)` | 0 = frozen, `CGL_PHYS2D_TIME_ONE` (256) = real time. Above 256 is clamped **and counted** (`cgl_phys2d_time_clamped()`) |
+| `uint16_t cgl_phys2d_time_scale(w)` / `cgl_phys2d_time_accum(w)` | The scale / the sub-step remainder (always < 256). For diagnostics |
+| `uint8_t cgl_phys2d_advance(w)` | One **frame** of scaled time: feeds the accumulator and runs 0 or 1 sub-steps, returning how many ran. With a scale of 256 it is `step()` plus two additions, and the test suite pins that byte for byte |
+
+Every constraint function above is compiled in **every** build, including the default one where the pool does not exist; in that build they refuse and count rather than failing to link, so turning the knob on is a change of one value and not a change of call sites.
+
+A **capsule** is a segment with a radius — the shape a thick line traces — and it is the world's answer to a "capsule body" without being one: it is static by construction, it does not live in the broad phase grid, and its pass is a loop over the bodies behind an exact AABB reject (chapter 26 has the reasoning; this is only the shape of the API). Slot `r < 0` marks a capsule as free, exactly as `a < 0` does for a spring.
+
+```c
+typedef struct {
+    int16_t x0, y0;    /* segment end P0, Q12.4                                 */
+    int16_t x1, y1;    /* segment end P1, Q12.4; P1 == P0 is a circle of radius r */
+    int16_t r;         /* capsule radius, Q12.4; negative marks a FREE slot      */
+} cgl_phys2d_capsule_t;                                                    /* 10 bytes */
+
+#define CGL_PHYS2D_CAPSULE_LIMIT_Q4 ((int16_t)(1 << 14))  /* endpoints: +-1024 px */
+#define CGL_PHYS2D_CAPSULE_MAX_R_Q4 ((int16_t)(1 << 12))  /* radius:    <= 256 px */
+```
+
+| API | Semantics |
+|---|---|
+| `int cgl_phys2d_capsule_add(cgl_phys2d_t *w, const cgl_phys2d_capsule_t *c)` | Adds one barrier, returns its slot, or **-1** when refused (full pool, no pool in this build, `r < 0`, `r > CGL_PHYS2D_CAPSULE_MAX_R_Q4`, or an endpoint past `CGL_PHYS2D_CAPSULE_LIMIT_Q4`). Refusals are **counted**. Unlike a spring it names no bodies, so it may be added before, after or without any |
+| `bool cgl_phys2d_capsule_set(w, i, c)` / `bool cgl_phys2d_capsule_remove(w, i)` | Rewrite a slot in place (same validation) / free one. Removing an empty slot is `false` and is *not* a refusal |
+| `uint16_t cgl_phys2d_capsule_count(w)` / `const cgl_phys2d_capsule_t *cgl_phys2d_capsule_at(w, i)` | Live barriers / one slot (`NULL` for a free or out-of-range one) |
+| `uint32_t cgl_phys2d_capsule_rejected(void)` | Cumulative refused `_add()` / `_set()` calls; normally 0 |
+
+The two bounds in the table are refusals rather than clamps for the module's usual reason: the narrow phase squares a coordinate difference and a radius sum, so a capsule at the far end of the `int16_t` range would overflow the `int32_t` products the contact test is written in. The world only ever looks at ±40 px around the panel, so nothing is lost by refusing the rest.
+
 | API | Semantics |
 |---|---|
 | `uint16_t cgl_phys2d_capacity(const cgl_phys2d_t *w)` | Pool capacity. In runtime-storage mode it returns `capacity`, otherwise the compile-time `CGL_PHYS2D_MAX_BODIES`. It is a function rather than a member because in the embedded form a member would become a constant resident in RAM, and `sizeof(cgl_phys2d_t)` is part of the resource cost the module publishes |
 | `void cgl_phys2d_storage(cgl_phys2d_storage_t *st, body, next, cell_head, cap)` | [User-storage mode only] Packs caller-declared storage into a descriptor |
 | `bool cgl_phys2d_init_storage(cgl_phys2d_t *w, const cgl_phys2d_storage_t *st)` | [User-storage mode only] The only way to obtain a usable world in that mode. It returns false for a null array, zero capacity, or a capacity beyond the `int16_t` index range, and leaves the world in an **unusable** state (a subsequent `step()` does nothing) |
-| `void cgl_phys2d_reset(cgl_phys2d_t *w)` | Empties the world (the storage is retained). It **only zeroes `count`**: it frees nothing and notifies nobody that "your index now belongs to someone else", and it also zeroes `step` |
+| `void cgl_phys2d_reset(cgl_phys2d_t *w)` | Empties the world (the storage is retained): it zeroes `count`, `step`, the two optional pools and the time accumulator, and **sets the time scale back to real time** (a world has no init call, and `0` already means "frozen", so leaving the field alone would make a zero-initialised world silently still). It **only zeroes `count`** for the bodies: it frees nothing and notifies nobody that "your index now belongs to someone else" |
 | `int cgl_phys2d_add(cgl_phys2d_t *w, x, y, vx, vy, r, flags)` | Adds one body and returns its index; returns **-1** when the pool is full |
-| `void cgl_phys2d_step(cgl_phys2d_t *w)` | Integrates one step and solves every contact. It is **exactly one step**; when that happens is decided entirely by the caller. `step` is incremented on every step |
+| `void cgl_phys2d_step(cgl_phys2d_t *w)` | Integrates one step and solves every contact, then the rigid links, then the barriers. It is **exactly one step** and it **ignores the time scale**; when that happens is decided entirely by the caller. It counts what moved, not who asked (chapter 25) |
 | `int16_t cgl_phys2d_to_px(int16_t q)` | Fixed-point to pixels (**truncating**) |
 
-Compile-time consistency gates (all at the end of `cgl_phys2d.h`, using `_Static_assert`): grid cell 1..256 pixels, pool capacity 1..32767, world bounds not above 32767, positive grid W/H, and **the anchors of the reference geometry** — `CGL_PHYS2D_CELL_Q4 == 8 * ONE`, `WORLD_W == 400 * ONE`, `WORLD_H == 256 * ONE`, `GRID_W == 50`, `GRID_H == 32`. The reason is that the physics tuning (the 5-neighbourhood broad-phase sweep and the assumption in `cgl_phys2d__resolve()` that only neighbours are submitted) was measured on a 400×256 world with a 50×32 grid; a macro that quietly changes the grid **does not fail loudly** but makes collisions stop happening, with the sole symptom that "balls pass straight through the lattice". When the world dimensions are changed deliberately, these gates must be re-derived at the same time.
+Compile-time consistency gates (all at the end of `cgl_phys2d.h`, using `_Static_assert`): grid cell 1..256 pixels, pool capacity 1..32767, world bounds not above 32767, positive grid W/H, the constraint and capsule pools 0..32767 (a slot index is an `int16_t`), the capsule at exactly 10 bytes (it is a published cost), and **the anchors of the reference geometry** — `CGL_PHYS2D_CELL_Q4 == 8 * ONE`, `WORLD_W == 400 * ONE`, `WORLD_H == 256 * ONE`, `GRID_W == 50`, `GRID_H == 32`. The reason is that the physics tuning (the 5-neighbourhood broad-phase sweep and the assumption in `cgl_phys2d__resolve()` that only neighbours are submitted) was measured on a 400×256 world with a 50×32 grid; a macro that quietly changes the grid **does not fail loudly** but makes collisions stop happening, with the sole symptom that "balls pass straight through the lattice". When the world dimensions are changed deliberately, these gates must be re-derived at the same time. (A capsule needs none of them re-derived — chapter 26.)
 
 ### 15.4 `cgl_iso2d`: Projection and Depth Sorting
 
@@ -2484,11 +2581,11 @@ cmake -B build src/ext && cmake --build build      # -> libcytgl_ext.a
 cc -std=c11 -O2 -Iinclude my_app.c src/ext/cgl_phys2d.c src/ext/cgl_iso2d.c -o my_app
 ```
 
-**A mode-B build contains only the framework-independent half** (the physics pair, the particle engine, the shatter scene, the gravity ball, and the generated tables). The drawers (`cgl_particles_view.c`, `cgl_debris_view.c`, `cgl_bounce_view.c`) include `<cytgl/cgl_canvas.h>`, so they are added to the target only when the framework target exists in the build graph — a standalone build that tried to compile them would fail, which is a promise kept rather than a limitation.
+**A mode-B build contains only the framework-independent half** (the physics pair, the particle engine, the emitter, the shatter scene, the gravity ball, and the generated tables). The drawers (`cgl_particles_view.c`, `cgl_emitter_view.c`, `cgl_debris_view.c`, `cgl_bounce_view.c`) include `<cytgl/cgl_canvas.h>`, so they are added to the target only when the framework target exists in the build graph — a standalone build that tried to compile them would fail, which is a promise kept rather than a limitation.
 
 `src/ext/CMakeLists.txt` publishes one include root (the repository's `include/`), so `<ext/...>` and `<cytgl/...>` sit side by side under the same `-I`. The install rules place `libcytgl_ext.a` in `lib/` and the module headers in `<prefix>/include/ext/` (deliberately **not** inside `include/cytgl/`). The core generates no `find_package` configuration, and neither does the module: consume it as `cytgl::ext` through `add_subdirectory()` / `FetchContent()`.
 
-**Turning an individual effect off** (`CGL_CFG_PARTICLES` / `CGL_CFG_DEBRIS` / `CGL_CFG_BOUNCE`, all defaulting to 1)
+**Turning an individual effect off** (`CGL_CFG_PARTICLES` / `CGL_CFG_EMITTER` / `CGL_CFG_DEBRIS` / `CGL_CFG_BOUNCE`, all defaulting to 1)
 
 Not linking them is the normal way to pay nothing, and it requires no macros: `libcytgl.a` never lists the module, and a build that does not reference it costs 0 bytes of Flash and RAM. The macros address one specific situation — a build that **collects source files per directory** (which is what this repository's firmware build does) compiles every `.c` under `src/ext/` whether or not anyone calls it:
 
@@ -2496,11 +2593,12 @@ Not linking them is the normal way to pay nothing, and it requires no macros: `l
 cc -DCGL_CFG_PARTICLES=0 ... src/ext/cgl_particles.c src/ext/cgl_particles_view.c   # both become empty
 cc -DCGL_CFG_DEBRIS=0    ... src/ext/cgl_debris.c    src/ext/cgl_debris_view.c      # same as above
 cc -DCGL_CFG_BOUNCE=0    ... src/ext/cgl_bounce.c    src/ext/cgl_bounce_view.c      # same as above
+cc -DCGL_CFG_EMITTER=0   ... src/ext/cgl_emitter.c   src/ext/cgl_emitter_view.c     # same as above
 ```
 
 For the **RAM** to actually come back, the application side must cooperate: storage declared as a static member of a page still exists after the engine has been compiled out. Size the particle pool with `CGL_PARTICLES_STORAGE_BYTES(n)` (or lower `CGL_PARTICLES_MAX`), and drop a page from the build as well if it is not wanted.
 
-**These macros are build-level**: two translation units, one seeing 0 and the other seeing 1, cannot share the same `cgl_particles_t`. Put them in the build system, not in a local definition inside some file. This holds all the more for `CGL_PHYS2D_USER_STORAGE` — it **changes the memory layout of `cgl_phys2d_t`**, and mixing the two layouts in one binary is undefined behaviour.
+**These macros are build-level**: two translation units, one seeing 0 and the other seeing 1, cannot share the same `cgl_particles_t`. Put them in the build system, not in a local definition inside some file. This holds all the more for `CGL_PHYS2D_USER_STORAGE`, `CGL_PHYS2D_MAX_SPRINGS` and `CGL_PHYS2D_MAX_CAPSULES` — all three **change the memory layout of `cgl_phys2d_t`**, and mixing two layouts in one binary is undefined behaviour. The two pools differ from the effect switches in one way worth remembering: `0` is the **default** for both, and it is the only setting under which the world costs nothing at all (chapter 25, section 25.6 and chapter 26, section 26.5).
 
 ### 15.9 Contracts, Guarantees, and Limits
 
@@ -2660,10 +2758,13 @@ Review of the key points:
 
 ### 16.1 Adding a Widget
 
-There are two reference implementations, answering two different questions:
+There are three reference implementations, answering three different questions:
 
 - **The application's own widget**: it suffices to satisfy the seven rules of Section 9.6, without touching the framework at all. The smallest complete examples are `cgl_panel.c` (about 30 lines) and `cgl_label.c`.
 - **The framework's own widget**: `src/core/cgl_bar.c` is the model — it needs `cgl_anim`, configurable geometry and its own failure counters, and it must ship with per-pixel specification tests. `src/core/cgl_arc.c` shows the more complex case (its own rasterizer + color table + dial).
+- **A widget that takes input**: `src/core/cgl_button.c` (chapter 21.3) is the model — the two input doors (touch hit tested against the frame including the subtree offset, keys only while focused), the rule that an event is consumed only when it was really handled, "the release is what acts" so that sliding off cancels, and a derived disabled look rather than two more colour fields. `src/core/cgl_slider.c` adds dragging to that, and `src/core/cgl_toggle.c` adds a tween.
+
+Before writing a new control, check chapter 22.4: a slider, a switch and a gesture recognizer already exist, and "on / off" and "a value between two limits" cover most of what a new widget is usually for.
 
 ### 16.2 Making a "thing" translucent as a whole
 
@@ -2793,6 +2894,20 @@ The frame rate ceiling is set by the bus: 42.5 MHz SPI pushing 320×172×2 bytes
 
 The language standard is C11 with compiler extensions disabled (`CMAKE_C_EXTENSIONS OFF`); when no build type is specified the default is `Release`; the library target is `cytgl` (alias `cytgl::cytgl`), and the only public usage requirement is the include directory `include/`; under GCC/Clang `-Wall -Wextra -Wpedantic -Wshadow -Wcast-align -Wstrict-prototypes -Wmissing-prototypes -Wundef -Wno-sign-conversion` is enabled, and under MSVC `/W4`. The install rules place `libcytgl.a` into `lib/` and `include/cytgl/` into `include/`; no `find_package` configuration is generated, and consumption is via `add_subdirectory()` / `FetchContent()`.
 
+`CMakePresets.json` (CMake 3.21+) names the four things a consumer actually does with this repository, so that none of them has to be remembered as a set of `-D` flags. The presets are only sets of the `CYTGL_*` options above — there is no second build system, and each one writes into its own `build/<preset>/` directory:
+
+| Preset | What it configures | What it is for |
+|---|---|---|
+| `minimal` | everything `OFF` | `libcytgl.a` and nothing else; the preset to measure Flash against |
+| `with-physics` | `CYTGL_BUILD_EXT=ON` | the core plus the optional 2.5D module (`cytgl::ext`) |
+| `with-all-ext` | everything `ON` | every optional piece, including the example targets (which are `EXCLUDE_FROM_ALL`, so no ARM toolchain is required to configure) |
+| `host-test` | `CYTGL_BUILD_TESTS=ON`, `CYTGL_BUILD_EXT=ON` | the PC regression suite — the one to run before committing anything that touches a rasteriser |
+
+```bash
+cmake --list-presets
+cmake --preset host-test && cmake --build --preset host-test && ctest --preset host-test
+```
+
 ### 18.2 Commands
 
 ```bash
@@ -2828,9 +2943,20 @@ The tests compile and run the **real framework source**, replacing only the disp
 | Test | What it verifies |
 |---|---|
 | `alpha_test` | Per-pixel specification of group opacity: overlaps are not blended twice, correct across 10 bands, bit-identical after restore, nesting beyond `CGL_CFG_ALPHA_LEVELS` is counted |
-| `page_test` | Page + clock + tween + subtree pan: fixed-step execution, no catch-up after a stall, per-type and per-page transition tables, Genie warp geometry (`p = 0` identity, per-row step never exceeding 1, no holes in the funnel) |
+| `page_test` | Page + clock + tween + subtree pan: fixed-step execution, no catch-up after a stall, per-type and per-page transition tables, Genie warp geometry (`p = 0` identity, per-row step never exceeding 1, no holes in the funnel), and -- new in chapter 28 -- the **composed descriptor** (a spec's motion + fade + curve + duration are honoured, the page's own declaration still outranks it, out-of-range nonsense is degraded rather than obeyed, and `CGL_TRANS_FADE` is the channel with no motion) and **mid-flight reversal** (a BACK during a PUSH re-aims the tween and *undoes* the navigation: the geometry is continuous at the flip, the stack and the lifecycle come back, `transitions` does not move while `reversals` does, a BACK during a POP is still refused, and an unrelated request keeps the old finish-then-apply path) |
 | `widget_test` | Rules that screenshots cannot adjudicate: `CGL_CFG_WIDGET_MAX_CHILDREN` is enforced and counted, the default flags are exactly `VISIBLE\|CLIP`, hit testing respects `CGL_WF_CLIP`, warped subtrees are not hit |
 | `bar_test` | Bar widget per pixel: value-to-fill mapping, rounding, self-clearing drawing, border and segments, damage discipline, tweening. Writes `build/bar_test.ppm` / `.bmp` |
+| `gradient_test` | Colour ramps: exact end points, monotone walk (asserted on 4x4 tile means -- the scale the eye integrates at and the scale the ordered dither works at; per pixel only a one-level dip is allowed), the division-free two-stop path and the dividing multi-stop path agreeing to within the documented one LSB, pan and clip honoured by **both** the row-pointer and the per-pixel warp path, radial ramps being circles, degenerate width/radius not dividing by zero, and the dither's four promises -- a flat fill bit-identical, no identical-row run longer than 4 (with the dither off, the converse: the banding is measurably back), 4x4 tile means landing back on the exact colour, and a vertical ramp's **row average** free of any phase-dependent sawtooth (the one defect that survives every per-pixel and per-tile check; a Bayer table measures 72/256 of a level there against this table's 6). Writes `build/gradient_test.ppm` / `.bmp` |
+| `layout_test` | The one-shot layout engine: gap counted between items and not after the last one, all six alignment combinations, equal splitting ending flush and never differing by more than a pixel, grid cells and spans, and overflow / rejection being **counted** rather than absorbed. Writes `build/layout_test.ppm` / `.bmp` |
+| `button_test` | The push button: self-clearing including the rounded corners, press/release as states, "a click fires on release while pressed" (slide off and let go = no click), keys only reaching a focused button, disabled ignoring everything, setters damaging only when the drawn pixels can change. Writes `build/button_test.ppm` / `.bmp` |
+| `slider_test` | The draggable slider: the value -> pixel -> value round trip (draw the handle, touch the pixel it was drawn on, get the value back), exact ends and clamping at both, "`on_change` fires on the user and not on the caller's write", the round-capped drawing staying inside the frame, self-clearing, and vertical / reversed / disabled being one widget rather than three special cases. Writes `build/slider_test.ppm` / `.bmp` |
+| `toggle_test` | The animated switch: the state flips at once while the pixels follow, one tween driving both the knob and the track, a snap and the end of an animation being the same pixels, "the release acts and only inside", keys needing focus, self-clearing including the corners outside the capsule. Writes `build/toggle_test.ppm` / `.bmp` |
+| `icon_test` | The 1-bit icon, and the bit order first: an asymmetric "L" mask read with a mirrored or transposed stride lights a different corner of the frame, so specific pixels are asserted ink and others are not; the bytes-per-row stride (a 12 px mask spans two bytes), self-clearing, `set_bits * scale^2` of ink **exactly** at three scales, the three alignments with exact edges, a glyph wider than its frame clamped to the left edge (and its clipped part leaving no trace), the disabled colour being exactly `cgl_color_lerp_q8(fg, bg, 96)`, refusals counted, no-op setters damaging nothing, and the public rasteriser obeying a 4x4 clip. Writes `build/icon_test.ppm` / `.bmp` |
+| `list_test` | The scrolling list, where one gesture means two things: the view arithmetic is exact and clamped (`ceil` visible count, `count - visible` scroll range), `cgl_list_select()` scrolls the **least** amount that shows the row, the cursor follows the finger **down** while the callback fires on **release** and only when the gesture stayed under half a row, a release outside cancels, a 33 px drag moves exactly two rows and picks nothing, a drag past the end clamps and recovers as the finger returns, no key event is consumed, `cgl_list_select()` never fires `on_select` and `cgl_list_activate()` always does, the unfocused cursor and disabled palette are the framework's own mixes exactly, a shorter item set clamps rather than resets while a NULL array is refused and counted, a row's icon lands at the row's inset, and the scrollbar's thumb is exact at both ends. Writes `build/list_test.ppm` / `.bmp` |
+| `showcase_test` | The four demonstration pages, built with `APP_FX_SHOWCASE=1` -- the only target in the suite that turns that switch on. They are created by the standard one-shape-one-call contract; the gallery's **key model** was rewritten after being measured: the button really does hold the focus (without it a tap reaches the widget tree and no widget takes it), and the same tap both walks the cursor one row and presses that focused button through the **framework's own key path** (`cgl_widget_dispatch_event`) -- so `on_click` really runs, and two taps are the toggle on and then off; a repeat and a release after 600 ms move nothing (they cannot reach this page), and six taps lap the list. The tree really paints (not one sentinel pixel survives). The showcase submenu opens a demo with the **composed** transition it declares (`SLIDE_LEFT` *and* `FADE_THROUGH` in one navigation), a BACK mid-flight reverses it -- `transitions` stays put while `reversals` becomes 1 -- and **all three demos are reachable with that one key**: tap to open, come back, and `on_resume` has advanced the cursor, so gallery, fx and rigid open in turn. That is the other half of "a pushed page never receives a repeat". The rigid page's **capsule corral** holds (600 steps, ten bodies, none escapes), the rigid link's length never drifts over the next 600 (the assertion is a bound on the Q24.8 squared-radius error), a freshly launched pendulum sweeps 56 px, three presses reach time scale 0 and the next 200 steps move **not one body by one unit**, and no scale was clamped; the particle page's **scripted finger** really produces a TAP, that TAP really reaches `cgl_emitter_emit()`, the pool never overflows and no descriptor is refused |
+| `perf_probe` | **Not an assertion -- an instrument** (`NOTEST`, registered with nothing): it pushes pages through the real navigator with a panel driver that only *counts* pixels, so the pixels pushed per frame are the bus's cost, `px * 16 / f_spi`, independent of the host; it runs every painter through the presenter's own loop (a 320 x 4 canvas at each band, clipped to it), so a radial ramp can be compared against a linear one over the same rectangle; and it hides one subtree at a time with `CGL_WF_VISIBLE` and re-measures, so "who spent this frame's CPU" is an answer. It prints three tables -- pages (transition and steady state), painters, and the same painters under the POP default's **suction** (warp) transition. Every number in 28.6 comes from here. |
+| `blur_test` | Soft shapes and the in-band blur, measured rather than eyeballed: a feathered rectangle weighing the **same** as the hard one of the same size (the row sum is the measurement and the tolerance is the panel's own colour truncation), the ramp being symmetric about the shape's edge (the half-pixel mistake), a soft disc staying a circle with `pi r^2` of ink, a box blur leaving a constant field and its own rectangle exactly alone, **not inventing a channel** (a red/blue checkerboard must keep a zero green channel -- this is where the packed-RGB565 average was caught), the band limit measured against a full-height canvas (horizontal-only detail differs by 0, vertical-only by 19 of 63, two-dimensional by 10), and the shadow widget surviving a band that holds nothing but halo. Writes `build/blur_test.ppm` / `.bmp` |
+| `touch_test` | The gesture recogniser: tap vs drag at the slop boundary from both sides, "a swipe needs speed and not just distance" (the same displacement over 150 ms and over 2 s), the four directions, `LONG_PRESS` arriving while the finger is down and exactly once, its degradation when `tick()` is never called, the 32-bit millisecond wraparound, single-touch isolation, "a key press is not consumed by a gesture recogniser", and the navigation helpers really requesting a navigation |
 | `arc_test` | Radial primitives and anti-aliasing: all 65536 angles compared against libm, `isqrt` compared against `sqrt`, circle/line/arc geometry, band consistency and pan. Writes `build/arc_test.ppm` / `.bmp` |
 | `watch_test` | Using `cgl_arc` and `cgl_watch` **as modules**: the default configuration is already a usable watch, calendar carry, angle conventions, the baked table matching the shipping baker, "an incrementally damaged frame == a full redraw" |
 | `logo_test` | A 20-second (1250-step) physics long run: period, point count, bounding box, no `int16` overflow, `z` within range, heavy balls knocking dots away |
@@ -2843,12 +2969,18 @@ The tests compile and run the **real framework source**, replacing only the disp
 | `clock_tick_frames` | The same set of snapshots for that movement |
 | `cgl_iso2d_test` | Projection formulas; the depth key must be `x+y` and not `y`; the sort of 200 rigid bodies is a true permutation and monotonic; sorting happens only once per step; all three camera styles stay inside the viewport |
 | `ext_smoke_test` | The module is usable **as a module**: include only `<ext/...>` and link `cytgl_ext`; one step displaces a rigid body by exactly velocity × step count; a repeated sort within the same step is short-circuited by a stamp |
+| `emitter_test` | The programmable emitter, measured rather than eyeballed: the rate is **exact** including the fractional ones (256/256 over 100 steps is exactly 100; 64/256 is exactly 4 over 16), the lifetime is exact and its ramp argument reaches **255** on the last live step, a beam along an axis has an **exactly zero** off-axis velocity (which an 8-bit sine table cannot give), the turbulence is symmetric about zero on both axes, drag never flips a sign, a bounce **leaves the particle on the side it came from** (the floor is placed so that the nearest face is the far one -- the case where "reflect about the nearest face" ejects the spark downwards through the floor), a trigger fires once per particle while `IGNORE` keeps reporting, a stuck particle stops being tested, the red -> blue ramp keeps a **green channel of exactly 0** at its midpoint (the packed-word interpolation gives 32), thirteen malformed descriptors are refused without changing the live one, two emitters seeded alike are bit-identical after 30 steps, and the painter honours the band margin and skips fully transparent particles. Writes `build/emitter_test.ppm` / `.bmp` |
 | `cgl_bounce_test` | Gravity ball contract: `vy += g` happens exactly **before** integration, energy decays within 900 steps, self-healing by identity, an invalid field yields an inert ball, two worlds are bit-independent |
 | `user_storage_test` | Caller-supplied storage shape: `CGL_PHYS2D_STORAGE_BYTES(n)` matches the struct byte for byte, `add()` returns -1 when over capacity, rejected storage makes the world inert. This test **must not** link `cytgl_ext` (the macro changes the struct layout) |
+| `phys2d_time_test` | The world's own clock, in the **default** configuration: `advance()` at real time is byte-identical to `step()` over 200 frames of a colliding scene, the rate is exactly `s*F/256` sub-steps for nine scales with the remainder left in the accumulator, scale 200's first five frames are the hand-written pattern `0,1,1,1,0`, a frozen world is byte-identical to one that was never stepped and its `step` stamp does not move, positions follow the sub-step count exactly, out-of-range scales are clamped and counted, a rebuild starts with an empty accumulator and at real time, and both optional APIs (constraints and capsules) refuse with a counter where their pools are compiled out. Links `cytgl_ext`, includes only `<ext/...>` |
+| `phys2d_spring_test` | Distance constraints, in their **own** configuration (`-DCGL_PHYS2D_MAX_SPRINGS=8`): an inert (`k = 0`) constraint is byte-identical to none, an anchored constraint and a two-body one give the **same distance sequence exactly** (with the peak speed asserted below the ceiling, because that equivalence is only true there), a soft spring pulls monotonically, overshoots undamped and settles on its rest length damped, a satisfied rigid link is a byte-for-byte no-op, one positional pass lands a 56 px link on 24 px, a 40 px link holds its radius within 2 px over 400 steps and really orbits (a pendulum, not a rail), a link survives a collision for the step it is solved in, a culled or coincident far end is skipped rather than divided by zero, the velocity ceiling holds even at `k = 4000`, `k = 256` does not grow over 500 steps, and two worlds with the same constraint are bit-identical. Owns a copy of the module source (the pool is a compile-time layout knob) |
+| `phys2d_capsule_test` | Static capsules (barriers), in their **own** configuration (`-DCGL_PHYS2D_MAX_CAPSULES=8`): a body driven at the middle of a segment stops at exactly `body.r + capsule.r` from the line with a normal velocity of **exactly zero** and its tangential velocity **bit-identical** (inelastic and frictionless, as equalities), 200 steps of resting on a wall do not creep by one unit, the three "closest feature" branches are told apart by *where the body lands* (pushed along the segment's axis near an end, along its perpendicular in the middle, and a body sliding exactly along a segment keeps its velocity untouched), a `P1 == P0` capsule and a **kinematic circle** of the same radius are **byte-identical** over 60 steps (which is what forces the wall impulse to be written in the contact solver's own impulse form rather than the algebraically equal version), a capsule no body can reach changes the simulation by **not one byte**, a kinematic body ploughs through, a closed box of four capsules holds twelve bodies for 600 steps with "no body is inside a wall at the end of **any** step" checked every step, and validation is a refusal plus a counter (negative radius, oversized radius, out-of-range endpoint, full pool). Owns a copy of the module source (the pool is a compile-time layout knob) |
 | `ext_example` | The complete call sequence of the extension module (9 rigid bodies, 20 steps, one camera fit, depth sort, drawing to a 96×48 character screen), printing an ASCII picture to stdout |
 | `render_test` | Per-pixel assertions on real scenes: the logo is still legible after projection, the old and new page regions of `COVER_UP`, the funnel outline of `GENIE_OUT/IN`, RESET/stack/pause. Writes the `.ppm` and `.bmp` of `frame00..frame25` |
 
 **Warnings are not failures**: only a non-zero exit code from compilation or execution counts as FAIL. When running the full suite without `CYTGL_BUILD_EXT` enabled, the extension module's tests are not registered (the build system prints an explicit skip notice).
+
+**Not in the table**: `anim_frames` (section 18.6) is built by the same suite but deliberately **not registered with CTest**. It is a recorder, not an assertion: one run writes a few hundred PPM frames per scene, which is the input of a GIF and has no place in a pass/fail suite.
 
 ### 18.4 Snapshots and Inspection
 
@@ -2893,7 +3025,7 @@ The display device, the screen and the navigator are members of the static varia
 | `s_board.nav.warp.progress_q8` | Warp progress (0 = unchanged, 256 = sucked into a single point) |
 | `s_board.nav.transitions` / `req_dropped` | Completed transitions / rejected navigation requests |
 | The page's `steps` / `frames` / `paused` | Logical steps / frames received by that page / whether it is covered |
-| Reader functions for the various counters | `cgl_screen_fps()`, `cgl_screen_dropped_events()`, `cgl_page_nav_depth/transitions/dropped()`, `cgl_widget_alpha_dropped()`, `cgl_widget_children_dropped()`, `cgl_bar_range_rejected()`, `cgl_arc_range_rejected()`, `cgl_bounce_bounces()`, `cgl_bounce_area_rejected()`, `cgl_debris_dot_count()`, `cgl_debris_active_dots()`, `cgl_particles_active()`, `cgl_particles_max_active()`, `cgl_particles_tick()`, `cgl_watch_frames()` |
+| Reader functions for the various counters | `cgl_screen_fps()`, `cgl_screen_dropped_events()`, `cgl_page_nav_depth/transitions/dropped()`, `cgl_widget_alpha_dropped()`, `cgl_widget_children_dropped()`, `cgl_bar_range_rejected()`, `cgl_button_clicks()`, `cgl_gradient_stops_dropped()`, `cgl_layout_overflow()`, `cgl_layout_rejected()`, `cgl_arc_range_rejected()`, `cgl_bounce_bounces()`, `cgl_bounce_area_rejected()`, `cgl_debris_dot_count()`, `cgl_debris_active_dots()`, `cgl_particles_active()`, `cgl_particles_max_active()`, `cgl_particles_tick()`, `cgl_watch_frames()`, `cgl_emitter_rejected()`, `cgl_blur_rejected()`, `cgl_blur_band_clipped()`, `cgl_phys2d_spring_rejected()`, `cgl_phys2d_time_clamped()`, `cgl_phys2d_capsule_rejected()`, `cgl_icon_rejected()`, `cgl_list_rejected()`, `cgl_page_nav_reversals()` |
 
 ### 18.6 Resource Generation Tools
 
@@ -2939,11 +3071,34 @@ cc -std=c11 -DCGL_CFG_WATCH_DIAL_LUT=0 -Iinclude tools/mkwatchlut.c \
 
 It takes no arguments and prints the two arrays `cgl_watch_face_lut_default[CGL_ARC_FACE_LUT_N]` and `cgl_watch_well_lut_default[CGL_ARC_RING_LUT_N]` to stdout; paste them over the corresponding arrays in `src/core/cgl_watch_dial.c`. `-DCGL_CFG_WATCH_DIAL_LUT=0` is required (otherwise the default configuration points at the very two arrays being generated). It is merely a wrapper around the framework's own `cgl_arc_surface_bake()`, and `watch_test` re-checks it item by item at runtime with the same baker, so that "the table drifting from its generator" cannot happen.
 
+**Animated GIFs** (recorded frames → one GIF)
+
+The snapshots of section 18.4 are the frames that *matter*, one picture per milestone with a caption; a GIF is the opposite — the frames in between, at a uniform cadence. `tests/anim_frames.c` records those, driving the same real pages on the same mock panel at the firmware cadence (`CGL_CFG_CLOCK_STEP_MS` = 16 ms), and writes one PPM per frame plus a `scene.txt` manifest holding the frame count, the per-frame delay and the chapter marks.
+
+```powershell
+tools/make_gifs.ps1                                    # build + record + encode every scene
+tools/make_gifs.ps1 -Scenes clock,bullet -Scale 2      # two scenes, upscaled 2x with NEAREST
+tools/make_gifs.ps1 -Scenes trans -KeepFrames          # keep the PPM frames after encoding
+
+build/host/anim_frames.exe bullet build/host/gifs/bullet      # one scene, directly
+python tools/ppm2gif.py build/host/gifs/bullet -o bullet.gif  # one frame directory -> one GIF
+```
+
+`anim_frames` takes a scene name and an output directory: `menu` (the sliding highlight bar, driven by real `CGL_EV_KEY_UP` events), `trans` (the transition gallery: S_IN/S_OUT, GENIE_IN/OUT, COVER_UP), `clock` (the entrance reveal and the ticking second hand), `flip` (the split-flap clock: all six cards turning, one digit a second, the `:09 -> :10` rollover and a whole-display flip), `smash` (one full round of the logo smash), `bullet` (bullet time: impact, freeze ramp, orbit) and `overlay` (the info page as a translucent overlay). It is built by the test suite but **not registered with CTest**: it is a recorder, and a few hundred frames per scene must not turn a `ctest` run into a 50 MB image dump. `tools/make_gifs.ps1` also deletes the frames after encoding them for that reason (`-KeepFrames` keeps them).
+
+A scene records every frame (`stride 1`) or every second frame (`stride 2`, read as 30 fps), and runs frames *without* recording to skip dead time between two takes — so a GIF assembled from the directory is a sequence of continuous takes with hard cuts between them, never a variable-speed stretch; the manifest's chapter marks say where each cut is. `tools/ppm2gif.py` is the only piece that needs a library (Pillow) and the only piece that knows GIF exists; it takes the delay from `scene.txt` unless `--delay-cs` overrides it, builds one **global** palette from sampled frames (a per-frame palette costs more than the pixels on a 200-frame GIF), and leans on Pillow's frame-delta optimisation, which is also why identical frames merge into one longer-duration frame without changing the total playing time. It can be pointed at any frame directory, so the `render_test` snapshots become an animation too:
+
+```powershell
+python tools/ppm2gif.py build/host/build -o transitions.gif --pattern "frame*.ppm" --delay-cs 8
+```
+
+Useful switches: `--colors` (default 128), `--dither none|fs|ordered` (default `none`; measured on the watch face the difference is 0.45/255 against 0.59/255 mean channel error while dithering costs about 25 % more bytes, so reach for it only if a broad gradient bands visibly), `--scale` (integer NEAREST upscale), `--every`/`--start`/`--end`, `--loop`, and `--list-chapters`.
+
 ### 18.7 Build System Pitfalls
 
 1. **Include path rules**: do not add `src/core` and `include/` to the global include path at the same time (public headers and private headers share names). Framework sources include their own headers by plain file name, so a single root `include/` suffices, and it serves both `<cytgl/...>` and `<ext/...>`. Do not add `-I include/ext` or `-I include/cytgl` separately either.
 2. **Collecting source files by directory is non-recursive, and moving a file fails silently**. In a build driven by a directory list (IDE project files, firmware build scripts), if a `.c` file is moved out of a listed directory the build produces **no error at all**; the linker simply no longer sees it. The entry points that must be changed together are: the top-level `CMakeLists.txt`, the source paths and include paths of the IDE project file, the firmware build script, `tests/CMakeLists.txt`, and the logo generation tool. The same applies to headers (module sources depend on `include/ext/` via `<ext/...>`). **The detection method is a byte-for-byte `size` comparison, not "the build succeeded"**.
-3. **Macros that must be consistent across compilation units**: `CGL_CFG_PARTICLES` / `CGL_CFG_DEBRIS` / `CGL_CFG_BOUNCE`, `CGL_PHYS2D_USER_STORAGE` (changes the struct layout), `CGL_CFG_ALPHA*`, `CGL_CFG_SCREEN_W/H`. Put them into the build system, not into a local definition inside some file.
+3. **Macros that must be consistent across compilation units**: `CGL_CFG_PARTICLES` / `CGL_CFG_EMITTER` / `CGL_CFG_DEBRIS` / `CGL_CFG_BOUNCE`, `CGL_PHYS2D_USER_STORAGE` (changes the struct layout), `CGL_CFG_ALPHA*`, `CGL_CFG_SCREEN_W/H`. Put them into the build system, not into a local definition inside some file.
 4. **Compile-time assertions**: `cytgl_config.h` validates the alpha level count and budget and the dependency relationship between the watch and the radial toolbox; `cgl_phys2d.h` validates the reference geometry anchors; `cgl_iso2d.h` and the bridge validate the sort-table capacity; the particles and the gravity ball each validate their own dimensions and parameters (for example, a restitution above 256 triggers `#error`). The purpose of these assertions is to turn "a parameter set to an impossible value" into a build error instead of "the effect looks a bit odd".
 5. **Numerical consistency**: `CGL_PHYS2D_MAX_BODIES` and `CGL_ISO2D_MAX_POINTS` must match; `CGL_CFG_SCREEN_W/H` must agree with the geometry table of the panel driver, the validation in `cgl_screen_init()` and the bitmap generation tool; `CGL_CFG_CLOCK_STEP_MS` determines the physics speed; font size and band height affect the page layout and the logo viewport derivation.
 6. The `text` section size is **path-dependent** (the HAL source embeds `__FILE__`), so comparing firmware size across directories is meaningless; only different configurations within the same directory can be compared.
@@ -3348,6 +3503,1403 @@ There is only one correct power-on sequence for the porting layer and the framew
 
 ---
 
+## 21. Colour Ramps, One-Shot Layout, and the Push Button
+
+Three modules that arrived together because they are a chain: a **ramp** is what makes a rectangle look like a surface, a **layout** is what decides where the rectangles go, and a **button** is the first widget that needs both *and* takes input. Each is optional in the sense that a page may ignore it entirely, and none of them changes anything about the band renderer, the widget tree or the event model.
+
+### 21.1 Colour Ramps `cgl_gradient`
+
+A ramp is a **canvas primitive** (`cgl_canvas_*` names) that lives in its own translation unit, exactly like `cgl_arc`: it draws into a `cgl_canvas_t` and knows nothing about widgets, so pan / warp / clip / `src_clip` are handled by the ordinary coordinate path with no special cases.
+
+Two ways to describe one, and one descriptor for both:
+
+```c
+/* The common case: two colours, one call. */
+cgl_canvas_fill_rect_gradient(c, r, colour_a, colour_b, CGL_GRAD_H);   /* or CGL_GRAD_V */
+
+/* Anything else: build a table (up to CGL_CFG_GRADIENT_STOPS = 4 entries). */
+static const cgl_gradient_t fire = { ... };      /* usually a static const in flash */
+cgl_gradient_init(&g, CGL_GRAD_V);
+cgl_gradient_add_stop(&g,   0u, CGL_RGB565(255, 255,  64));
+cgl_gradient_add_stop(&g,  96u, CGL_RGB565(255, 128,   0));
+cgl_gradient_add_stop(&g, 192u, CGL_RGB565(176,  32,   0));
+cgl_gradient_add_stop(&g, 256u, CGL_RGB565( 24,   8,   8));
+cgl_canvas_fill_rect_gradient_stops(c, r, &g);
+```
+
+Positions are Q8: 0 is the near edge, 256 the far edge. `cgl_gradient_at()` samples a ramp at any position, and sampling is what it does -- below the first stop and above the last one the ramp **holds** instead of extrapolating, so a caller cannot walk off the end of its own table.
+
+Radial ramps use the same descriptor with distance-over-radius as the parameter: `cgl_canvas_disc_gradient()` for the two-colour case, `cgl_canvas_disc_gradient_stops()` for a table (the classic "lit sphere" is a two-stop radial ramp).
+
+Six things decide the cost, and they are worth knowing before choosing a direction:
+
+| | vertical (`CGL_GRAD_V`) | horizontal (`CGL_GRAD_H`) |
+|---|---|---|
+| work | one colour **per row** | one colour **per pixel** |
+| path | `cgl_canvas_hline()` per row | row pointers, or `cgl_canvas_pixel()` under a warp |
+| fraction | `cgl_math_frac_q8()`, exact | an incremental Q24 accumulator, one division per rectangle |
+| warp | correct for free | falls back to the per-pixel door |
+
+The accumulator is the interesting one. `cgl_math_frac_q8()` is exact but takes nine iterations; running that per pixel would cost more than the pixels themselves. So the horizontal walk computes one Q24 step per rectangle and then adds:
+
+```
+step_q24 = (2^24 + span/2) / span          span = width - 1
+t        = (acc + 2^15) >> 16              acc += step_q24
+```
+
+Both ends stay exact and the drift is bounded by `span / 2^17` of a Q8 unit -- under one LSB for any span that fits on a panel this framework targets. The consequence to remember is documented rather than hidden: a horizontal and a vertical ramp **of the same two colours can differ by one LSB per channel** at the same fraction, which is the same order as the truncation `cgl_color_lerp_q8()` already has.
+
+One more rule, inherited from `cgl_canvas_fill_rect()`: these are **fills**, not blends. They overwrite, and they cover every pixel of the shape, because the framework never paints a background for a widget.
+
+#### Banding, and the ordered dither
+
+RGB565 has 32/64/32 levels per channel. A ramp that only spans a handful of them -- a dim backdrop is the usual case -- does not come out as a gradient but as a stack of flat bands: the demo sky (a 150-row three-stop vertical ramp) produces **18** distinct colours, one of which covers **18 consecutive rows**. That is the horizontal striping the eye catches, and it is not an arithmetic bug: every one of those rows has the correct answer, there are simply not enough answers to go round.
+
+The fix is to spend the sub-LSB remainder that `cgl_color_lerp_q8()` truncates away. Each channel is kept as a numerator in 1/256 of a level and truncated **plus a threshold** taken from a 4x4 threshold table indexed by the **screen** pixel, so a value between two levels becomes a mix of the two instead of one of them. Two properties make it cheap and safe:
+
+- **A value already on a level is untouched** (the threshold reaches at most 255/256 into the next one), so flat fills, both ends of a ramp and every single-colour shape stay bit-identical -- dithering on does not speckle a solid colour.
+- The threshold is a **pure function** of (screen x, screen y) and carries no state. That is the only shape a band renderer can use: a band is `CGL_CFG_BAND_H` rows and the tree is repainted per band, so anything that passes a remainder from one row to the next (error diffusion) needs state the renderer does not have, and the same row would dither differently depending on which band it landed in.
+
+**The arrangement of the table is not arbitrary, and that half of the story was added later.** Every pixel of a row of a vertical ramp gets the same colour, so the four x phases of a row are the four entries of one **table row**, and the row's average brightness is therefore exactly `sum(one table row) / 4`. The classic 4x4 Bayer matrix is balanced in its **columns** but not in its **rows** (the four rows sum to 352 / 608 / 416 / 672, means 88 / 152 / 104 / 168 against an ideal 128), so a vertical ramp comes out with a **period-4 sawtooth of +/-0.16 of a level** laid on its row average -- the "there is still a little striping" this page keeps being reported with, and it passes every other assertion in this manual: each of those rows is locally correct, the 4x4 tile mean is exact, and no pixel is more than one level from its own row's answer. A horizontal ramp never showed it, because there a screen column reads one table **column**, and Bayer's columns all sum to 512.
+
+The table is therefore a **most-perfect magic square** of order 4: every row, every column, both diagonals and **every 2x2 block** sums to the same value. The 2x2 part is not optional -- if the rows were made equal by giving every row the same threshold multiset, the table could only hold 4 of its 16 thresholds, and the row average would degenerate into four 1/4-level steps per level, i.e. it would trade the sawtooth for real flat bands (measured: that construction cannot even be a permutation of the 16 thresholds). Balancing the 2x2 blocks as well is what keeps the local density uniform while both axes' means are equal, and it is strictly stronger than Bayer even there, since Bayer's 2x2 sums swing over 416...608 and this table's do not move at all.
+
+Cost: **16 B of flash** (a `static const` matrix, which `CGL_CFG_GRADIENT_DITHER = 0` removes together with the code that reads it), **0 B of RAM**, one table load and three adds per pixel. Measured whole-firmware: H563 (showcase pages on, gradients really linked) **+660 B of flash**; G431 (`APP_FX_SHOWCASE=0`, the gradient module garbage-collected whole) **0 B**. The magic square costs **exactly** what Bayer cost -- the same sixteen thresholds (`8 + 16k`, so the ladder, and with it "a value already on a level is untouched", is unchanged), rearranged.
+
+Both properties are held by assertions rather than by a comment: section 10 of `tests/gradient_host_test.c` paints one ramp twice -- once as a single whole-screen band, once as 43 bands of `CGL_CFG_BAND_H` rows, bound exactly the way `cgl_display_present()` binds a canvas (a buffer starting at the band's first row, that row's **screen** number, the band rectangle as clip) -- and requires the two images to be **byte identical**. One trap is worth recording: the 4x4 matrix is exactly as tall as `CGL_CFG_BAND_H`, and a band-local row index is congruent to the screen row modulo 4 whenever the band height is a multiple of 4, so a dither that was re-anchored to the band is **invisible in the shipping geometry**; what catches it is the one-row binding in the same section, which is an extreme of the same property rather than a binding the presenter uses. The other bound is of the same size: the bias is added **before** the shift, so a pixel moves at most one level above the truncated value of its own row and never below (the largest numerator is `63*256`, and adding the largest threshold 248 still falls short of `64*256`) -- which is why no clamp is needed and why a speckle or a hue flip cannot happen.
+
+Two things to know before drawing on top of one: a pixel of a dithered fill is **not** exactly `cgl_gradient_at()` at that position (it is that value plus at most one level, and the 4x4 neighbourhood averages back to it) -- assert on the neighbourhood or with a one-level tolerance; and `cgl_gradient_at()` itself never dithers (it has no coordinates), so a custom widget that paints pixel by pixel and wants the dither goes through the rasteriser, not the sampler.
+
+Section 11 covers **the table's arrangement itself**: the demo sky ramp spread over 64 px (sixteen whole periods) and 172 rows (forty-three whole periods), the **row average** of 64 pixels, detrended with the **chord** (`v[i] - v[0] - i*(v[n-1]-v[0])/(n-1)`, scaled by `n-1` to stay integral), folded modulo `y & 3`, and the peak-to-peak of the four phase means. Not one float in the whole thing. Measured: **this table 6 (0.023 of a level)**, **a Bayer table 72 (0.281 of a level)**, dither off 39 -- so the bound is **24**: four times the shipping number and a third of the one the section exists to catch. With the dither off the assertion is written the other way round (there the phase dependence **is** the quantisation, which is the other side of "an undithered ramp is a stack of flat bands"), and both configurations have to pass.
+
+### 21.2 One-Shot Layout `cgl_layout`
+
+Every widget is positioned by an absolute `cgl_rect_t`, and that is deliberate: a band renderer has no layout pass. What that costs is that *somebody* has to compute those rectangles, and until this module existed that somebody was each page by hand -- the same "add the gap, keep a running y" arithmetic copied into every page with more than two widgets on it.
+
+It is not a constraint solver and not a second geometry model. There is no measure pass, no dirty propagation, no per-frame work: a layout function reads the box and the widgets' **current** sizes, writes frames with `cgl_widget_set_frame()` and returns. Nothing about drawing, events, culling or hit testing changes, and a widget cannot tell whether its frame was written by a page or by this module.
+
+Call it from `on_create()` (or from `on_frame()` in a page that re-layouts on entry), **once**. Calling it every frame would be pointless and expensive, because `cgl_widget_set_frame()` marks the old *and* the new rectangle damaged.
+
+```c
+cgl_widget_t *row[3] = { &a.base, &b.base, &c.base };
+
+/* Pack, keeping each item's own size. */
+cgl_layout_stack(row, 3, cgl_rect_wh(8, 8, 300, 26), CGL_LAYOUT_ROW, 6, CGL_LAYOUT_CENTER);
+
+/* Or split the box into equal slots and stretch the cross axis. */
+cgl_layout_stack_equal(row, 3, cgl_rect_wh(8, 8, 300, 26), CGL_LAYOUT_ROW, 6);
+
+/* Grid: item i goes to column i % cols, row i / cols. */
+cgl_layout_grid(items, 6, cgl_rect_wh(8, 40, 300, 120), 3, 2, 4, 4);
+
+/* Spanning: a title that covers both columns. */
+cgl_widget_set_frame(title, cgl_layout_cell(box, 2, 3, 4, 4, 0, 0, 2, 1));
+```
+
+Alignment is `CGL_LAYOUT_START / CENTER / END` and it is deliberately **not** `cgl_align_t`: that one answers "where does a line of text sit in its box" and its names are about writing direction, while this one answers "where does a box sit in a box" along either axis. Three alignments x two axes = six combinations, and "END" means the bottom edge on a column and the right edge on a row.
+
+Three details the module refuses to be quiet about:
+
+- **Overflow is counted, not clipped.** Nothing scales to fit; an item that runs past the box is counted in `cgl_layout_overflow()` and drawn where the arithmetic puts it. A layout that quietly squeezed itself produces a UI that looks almost right on the panel it was written for and wrong on the next one.
+- **A degenerate grid is refused.** `cols == 0`, `rows == 0`, gaps wider than the box, or more items than cells: the call is counted in `cgl_layout_rejected()` and (for `cgl_layout_cell()`) returns `cgl_rect_none()`. A grid with more items than cells refuses **the whole call** rather than placing the first ones, because a page in which half the buttons exist is worse than one in which none do.
+- **Equal splitting ends flush.** The leftover pixels of the division are spread one at a time over the first slots (cumulative division), so no slot differs from another by more than one pixel and the row still ends flush with the box. The alternative -- give the remainder to the last slot -- makes the last button visibly wider as soon as the box is not an exact multiple.
+
+### 21.3 Push Button `cgl_button`
+
+The first built-in widget that **takes input**. It follows the recipe of section 16.1 like the others (base first, one vtable, `draw` fills its own frame, setters damage only when the pixels can change) and adds three states and two input doors.
+
+| State | Fill | Caption |
+|---|---|---|
+| released | `bg`, or `grad` when a ramp is attached | `fg` |
+| pressed | `bg_press`, or `grad_press` when attached | `fg`, shifted by `press_shift` pixels |
+| disabled | `bg` faded half way into `corner` | `fg` faded into that |
+
+`pressed` is the widget's own **state**, not a transient: the button stays pressed while the finger is down and until the matching release arrives. That is what makes "slide off the button and let go" cancel the click instead of firing it -- the single most common bug in a hand-rolled touch handler.
+
+**Input: the framework has no focus manager.** There is no keyboard, no tab order and no single "current widget" in a page that may hold a dial, a list and three buttons at once. So the button takes input from two places and lets the page choose which one is live:
+
+```c
+/* Touch: hit tested against the button's frame, offset included. Self-contained. */
+/* Keys: only while focused -- the page moves that flag; that is the "cursor". */
+cgl_button_set_focused(&ok, true);
+```
+
+Both doors return true ("consumed") only when they really did something with the event, so `cgl_widget_dispatch_event()` keeps walking otherwise. A release with no press in flight is not consumed; a `TOUCH_DOWN` outside the frame is not consumed.
+
+The callback fires **on release while pressed**:
+
+```c
+static void on_ok(cgl_button_t *b, void *user)
+{
+    cgl_page_nav_request(&app->nav, CGL_NAV_POP, CGL_TRANS_AUTO, NULL);
+}
+cgl_button_set_on_click(&ok, on_ok, app);
+```
+
+Two rules that come from the band pipeline and are not negotiable:
+
+- **The widget covers its whole frame**, including the four corner areas when `radius > 0`. A rounded rectangle does not cover its frame and the framework paints no background for a widget, so `corner` -- "the colour behind the button", i.e. the page background -- is painted into those corners. `radius == 0` (the default) needs no corner colour at all.
+- **`corner` is also what `disabled` fades towards**, which is why it is a field and not a constant: dimming towards `border` would make a disabled button identical to an enabled one on the day the page never set a ring colour (its `border` defaults to its `bg`).
+
+`border_w` doubles as the padding, exactly as in `cgl_bar`: the caption is laid out inside the frame inset by `border_w`, and there is no second inset knob because the two would always be set to the same number.
+
+Gradients are **pointers**, not copies: `cgl_button_set_gradient()` takes a `const cgl_gradient_t *`, so a ramp can be a `static const` in flash and ten buttons can share it. Their lifetime has to cover the button's.
+
+### 21.4 Choosing Between Them
+
+| You want | Use |
+|---|---|
+| A panel that is not a flat colour | `cgl_canvas_fill_rect_gradient()` inside the widget's `draw` |
+| A "lit sphere" / LED / drop shadow fading out | `cgl_canvas_disc_gradient()` |
+| A flame / heat ramp for the particle engine | a 4-stop `cgl_gradient_t`, sampled through `cgl_gradient_at()` |
+| Five buttons in one column | `cgl_layout_stack_equal()` |
+| A title bar above a 2x3 grid | `cgl_layout_grid()` + `cgl_layout_cell()` with a column span |
+| A page that re-layouts on entry | the same calls, from `on_frame()` |
+| A single-key board with a cursor | `cgl_button_set_focused()` moved by the page |
+| A button that must look inert | `cgl_button_set_disabled()` |
+
+---
+
+## 22. Gestures, and the Widgets That Need Them
+
+Chapter 21 ended with a button, which takes input one event at a time. This one is about input that is a **motion**: a finger that goes down here, wanders, and comes up there. Three pieces arrived together, in the order they depend on each other -- a recogniser that turns events into gestures, and the two built-in controls that would otherwise each have had to re-derive what a drag is.
+
+### 22.1 The Gesture Recogniser `cgl_touch`
+
+The framework already ships the raw material: `cgl_event_t` has `CGL_EV_TOUCH_DOWN / MOVE / UP`, `cgl_widget_hit_test()` answers "which widget is under this point", and `cgl_button` shows how a widget consumes a touch. What none of that gives a *page* is the question every touch UI asks next -- "was that a tap, a long press, a drag or a fling" -- and hand-rolling it per page is how five pages end up disagreeing about what a swipe is.
+
+```c
+/* in the page's struct */
+cgl_touch_t touch;
+
+static void mypage_attach(cgl_page_t *page, const cgl_page_ctx_t *ctx)
+{
+    ...
+    cgl_touch_init(&pg->touch, on_gesture, pg);
+}
+
+/* in on_event, before the widget tree sees it */
+static bool mypage_event(cgl_page_t *page, const cgl_event_t *ev)
+{
+    const cgl_page_ctx_t *ctx = cgl_page_ctx(page);
+    my_page_t *pg = (my_page_t *)page->user;
+
+    cgl_touch_feed(&pg->touch, ev, cgl_screen_clock(ctx->screen)->now_ms);
+    return cgl_widget_dispatch_event(page->root, ev);
+}
+
+/* in on_frame, so a long press arrives while the finger is still down */
+static void mypage_frame(cgl_page_t *page, const cgl_clock_t *clk)
+{
+    my_page_t *pg = (my_page_t *)page->user;
+
+    cgl_touch_tick(&pg->touch, clk->now_ms);
+}
+```
+
+The state machine, with the defaults from `cytgl_config.h`:
+
+```
+press ──(no move, released quickly)──────────────> TAP
+      ├─(held past CGL_CFG_TOUCH_LONG_MS = 600)──> LONG_PRESS     (while held)
+      └─(moved past CGL_CFG_TOUCH_SLOP_PX = 6)───> DRAG_BEGIN
+               then, per move────────────────────> DRAG_MOVE
+               and on release────────────────────> DRAG_END
+                    plus, if it was long **and** fast enough,
+                    a following SWIPE_LEFT / RIGHT / UP / DOWN
+```
+
+Four things about it are decisions rather than consequences, and all four are the kind of thing that is invisible until it is wrong:
+
+- **It never consumes.** `cgl_touch_feed()` returns "at least one gesture was delivered", which is information, not ownership. A page that has widgets in its tree keeps dispatching the same event afterwards; that is what lets one page own a slider *and* navigate on swipes.
+- **DRAG_END is always emitted, and a swipe may follow it.** A slider must be able to put its value down whether the finger was flicked or lifted slowly; a page that navigates wants the fling. Emitting only one of the two would force every consumer to re-derive the other.
+- **A swipe needs speed, not just distance.** `CGL_CFG_TOUCH_SWIPE_MIN_PX = 30` alone would call "drag a slider 200 px over a second" a swipe, so the test is `displacement >= min_px AND displacement * 1000 >= min_speed * duration`, on the **dominant axis**. A fast drag on a slider can still be classified as a swipe, which is why every gesture carries the **start** coordinate: hit test it and decide who the gesture belonged to.
+- **Time is only ever used through differences.** `now_ms` wraps every 49.7 days, and every use of it is `now - t0` in unsigned arithmetic -- so a press that starts just before the wrap and ends just after has the right duration. There is deliberately no "is the clock newer than the press" comparison anywhere.
+
+`cgl_touch_tick()` is what makes a long press feel right (it arrives at the threshold, while the finger is still down). A page that forgets it still gets one -- on release instead -- so the mistake costs timing, not the gesture.
+
+Two helpers turn swipes into navigation, and they are functions the page calls rather than a binding the recogniser installs, because installing one would take the single callback slot away from the page itself:
+
+```c
+static void on_gesture(const cgl_gesture_ev_t *g, void *user)
+{
+    my_page_t *pg = (my_page_t *)user;
+
+    if (cgl_touch_nav_back(g, pg->nav)) { return; }        /* swipe right -> POP */
+    if (cgl_touch_nav_push(g, pg->nav, &pg->app->detail)) /* swipe left  -> PUSH */
+    { return; }
+}
+```
+
+Both pass `CGL_TRANS_AUTO`, so the navigator picks `SLIDE_RIGHT` for a POP and `SLIDE_LEFT` for a PUSH: the gesture and the picture agree without either of them naming a transition.
+
+### 22.2 The Slider `cgl_slider`
+
+A slider is a bar you can push. Where `cgl_bar` asks "how far along is this value", a slider asks "which value is the finger on", and both directions go through the same pair of shared mappings -- `cgl_math_frac_q8()` and its inverse, `cgl_math_value_q8()`, added to `cgl_math` for exactly this -- which is what makes its handle sit where a bar of the same range and frame would draw the same value.
+
+```c
+cgl_slider_init(&pg->volume, "volume", cgl_rect_wh(20, 40, 260, 20),
+                CGL_CFG_BG_COLOR, CGL_RGB565(64, 70, 84), CGL_CFG_ACCENT_COLOR,
+                CGL_CFG_FG_COLOR);
+cgl_slider_set_range(&pg->volume, 0, 100);
+cgl_slider_set_on_change(&pg->volume, on_volume, pg);
+```
+
+| Gesture | Effect |
+|---|---|
+| `TOUCH_DOWN` inside the frame | grab, and **jump to that position** |
+| `TOUCH_MOVE` while grabbed | follow the finger, clamped to the range |
+| `TOUCH_UP` | release |
+
+Touching anywhere on the frame jumps to the value under the finger. The alternative ("only the handle grabs, the track pages by a fixed step") is the desktop-scrollbar model, and it is the wrong one under a finger: the user is pointing at the value they want, not at the handle. It also makes the widget behave identically whether the handle is 2 px or 20 px wide.
+
+Everything is drawn with the framework's round-capped stroke, which is already an antialiased capsule -- a groove, the same groove cut short at the handle, and a handle across it. There is no rounded-rectangle code in the widget, and one arithmetic detail of the capsule matters: a round cap extends the stroke by half its thickness at **each** end, so `track_w` is clamped to `knob_thick` and every length is expressed as "the total extent I want". Get that wrong and the handle hangs off the end of the groove by exactly `knob_thick / 2` pixels.
+
+`on_change` fires on **user** movement only. Dragging, and `cgl_slider_nudge()`, call it; `cgl_slider_set_value()` does not. That split is what lets a page keep a slider in step with its data model without the write coming back as "the user changed it" and sending the value out again.
+
+There is **no key handling**: the framework has no key code for "left" and "right", and inventing one here would decide for every page what a tap means. A single-key board drives a slider through `cgl_slider_nudge()` from the page's own key handling.
+
+### 22.3 The Switch `cgl_toggle`
+
+A toggle's whole value is that the answer is **visible at a glance without being read**, so the knob slides (the position says which way) and the track changes colour (the colour says it from across the room) -- driven by one `cgl_anim_t`, so the two cannot disagree about how far through the flip we are.
+
+```c
+cgl_toggle_init(&pg->wifi, "wifi", cgl_rect_wh(20, 120, 70, 32),
+                CGL_CFG_BG_COLOR, CGL_RGB565(56, 64, 88), CGL_CFG_ACCENT_COLOR,
+                CGL_CFG_FG_COLOR);
+cgl_toggle_set_on(&pg->wifi, true, false);   /* false = snap: no entrance animation */
+cgl_toggle_set_on_change(&pg->wifi, on_wifi, pg);
+```
+
+| Gesture | Effect |
+|---|---|
+| `TOUCH_DOWN` inside, released inside | flip |
+| `TOUCH_DOWN` inside, released outside | cancel |
+| `KEY_UP` while `focused` | flip |
+
+Both doors follow `cgl_button`: the release is what acts, so sliding off cancels, and the keyboard is only taken while focused. `KEY_DOWN` is deliberately **not** consumed -- the toggle has no pressed appearance to show for it (its feedback is the flip itself, and a half-pressed switch would be an animation that means "maybe"), so swallowing the key would only rob some other widget.
+
+A snap and the end of an animation are the **same pixels**: `animate = false` starts the same tween with a duration of 0 and finishes it at once. That is what makes "restore the saved setting without animating" look identical to "the user flipped it and it finished" -- a page would otherwise open with its switches a pixel off.
+
+Unlike the slider, `cgl_toggle_set_on()` **does** fire `on_change`. The difference is not an inconsistency: "the state changed" is the same event whoever caused it, while a slider's callback exists precisely to keep the page's own write from coming back.
+
+### 22.4 Choosing Between Them
+
+| You want | Use |
+|---|---|
+| "Hold this to open a menu" | `CGL_GEST_LONG_PRESS` (and call `cgl_touch_tick()` from `on_frame`) |
+| Swipe right to go back | `cgl_touch_nav_back()` in the gesture callback |
+| A continuous value the user drags | `cgl_slider` |
+| A continuous value the user drags **and** you also set from the model | `cgl_slider` + `set_value()` (it will not echo back) |
+| On / off, visible across the room | `cgl_toggle` |
+| On / off on a one-key board | `cgl_toggle` + `set_focused()` |
+| On / off that must animate when restored | `cgl_toggle_set_on(..., true)` |
+| The raw "which widget was touched" question | `cgl_widget_hit_test()` (you do not need this module) |
+| A small tintable glyph (an arrow, a battery, a folder) | `cgl_icon` (chapter 27); one 1-bit mask, any colour, any whole-number scale |
+| The same glyph repeated down a column | `cgl_list` rows with `cgl_list_item_t::icon` -- one mask shared by every row, no widget per row |
+| A run of rows the user picks from, longer than the screen | `cgl_list` (chapter 27); the items are a caller-owned array, so a constant table costs nothing |
+| A run of rows on a board with no touch panel | `cgl_list` + `move()` / `move_page()` / `activate()` from the page's own `on_event` (it consumes no keys) |
+
+## 23. Soft Edges, Shadows, and the In-Band Blur
+
+### 23.1 Why This Module Blurs the Geometry
+
+The ordinary software blur reads the pixels around a target and averages them. This renderer cannot do that for a large region, and the reason decides the shape of every API in `cgl_blur.h`:
+
+1. **There is no framebuffer.** `320 x 172 x 2 = 110 KB` does not fit in the 32 KB of RAM this framework targets. What exists is one band of `CGL_CFG_BAND_H` rows, rasterised from the widget tree and pushed out.
+2. **A band is four rows tall.** A vertical blur of radius *r* needs rows up to *r* above and below the row being written, and those rows are simply not in the buffer. Each band redraws the tree from the root, so the *content* is reproducible -- but a primitive cannot ask the tree to re-render a neighbouring row: the walker is already inside a draw call.
+3. Therefore a **vertical** pixel blur is only exact when the region fits inside one band. Anything taller gets its vertical window clamped at each band boundary.
+
+So the module has two families, and they are different tools:
+
+* **Soft shapes** (23.2) -- a blurred edge *is* a coverage ramp instead of a coverage step, so the ramp is computed in closed form from the geometry. The result is a function of the shape alone: band-independent, no seam, no scratch, no extra RAM, and O(1) per pixel instead of O(radius). This is the same trade the framework already made for the page transition, which deforms the geometry rather than resampling the picture (see the note at the top of `cgl_canvas.h`).
+* **In-band box blur** (23.3) -- this one really does average pixels, which is the only way to do frosted glass (blurring *whatever is behind* is by definition not knowable from the geometry). It is exact horizontally and band-limited vertically, and the module counts every call where that limit bit.
+
+Both are integer-only, allocate nothing, and honour pan, clip and warp.
+
+### 23.2 The Soft Shapes
+
+```c
+/* A rectangle with `feather` pixels of smoothstep ramp instead of a one-pixel step */
+void cgl_canvas_fill_rect_soft(cgl_canvas_t *c, cgl_rect_t r, uint8_t feather,
+                               cgl_color_t color, uint16_t alpha_q8);
+
+/* The shadow of a rectangle: moved by (dx,dy), grown by `spread`, blurred by `feather` */
+void cgl_canvas_shadow_rect(cgl_canvas_t *c, cgl_rect_t caster, int16_t dx, int16_t dy,
+                            uint8_t spread, uint8_t feather, cgl_color_t color,
+                            uint16_t alpha_q8);
+
+/* A disc with a radial ramp at its edge: a round button's shadow, a glow, a soft dot */
+void cgl_canvas_disc_soft(cgl_canvas_t *c, int16_t cx, int16_t cy, int16_t radius,
+                          uint8_t feather, cgl_color_t color, uint16_t alpha_q8);
+```
+
+Three properties are worth knowing, because all three are things a screenshot would wave through:
+
+**The ink budget is exact.** Along a row the coverage of the left ramp plus the flat middle plus the right ramp sums to exactly the rectangle's width, so a feathered rectangle covers exactly as much area as a hard one of the same size. It holds because the ramp is a smoothstep and the smoothstep satisfies `s(t) + s(256-t) == 256`: the ramp's inner half and its outer half cancel pixel for pixel. The reason to insist on it is that a shadow that is *nearly* the right weight is a different grey from the panel next to it, and nothing in the picture would say so. (`blur_test` asserts it as a row sum, with a tolerance equal to the panel's own colour truncation.)
+
+**The feather is centred on the shape's edge.** A rectangle's inclusive span `[x0, x1]` has its boundary at `x0 - 0.5`, and the ramp measures from the *pixel centre*, so it carries that half pixel in its arithmetic. Getting it wrong shifts every soft edge half a pixel, which shows up in exactly one place: the mirror pair `(x0-1-k, x0+k)` no longer sums to 256. (Again: an assertion in `blur_test`, and the reason `cgl_blur.c` opens with a note about it.)
+
+**The interior never divides.** Both shapes answer "fully covered" and "not one pixel" with comparisons on the distance to the edge, so only the `2 x feather` boundary pixels per row reach a division. That is what keeps a full-screen soft edge affordable, and it is why the cost of a soft shape is proportional to its **boundary**, not its area.
+
+The two shapes arrive at their ramps differently, and the difference is worth a sentence. A rectangle's coverage separates into a row term times a column term, so it is one multiply per pixel. A disc's does not -- the ramp is a function of the distance from the centre -- so `cgl_canvas_disc_soft()` walks rows, and inside each row it first settles the two *exact* radii (inner edge, outer edge) with compares on a doubled-and-squared distance, and calls the integer square root only for the annulus between them. Two cheaper estimates (`d ~= (d^2 + r^2)/2r` and `2d ~= (r^2 - d^2)/r`) were tried and both were wrong: they are tangent lines at `d = r`, so their error grows as `(d - r)^2` without bound towards the centre. At radius 40 with feather 8 the disc still came out with the right area and the error was invisible; at radius 6 with feather 12 the *centre* of the blob lost 16 % of its coverage. A square root on the annulus is exactly right and, on a four-row band, is a few dozen calls per band.
+
+### 23.3 The In-Band Box Blur, and What It Can and Cannot Do
+
+```c
+void cgl_canvas_box_blur(cgl_canvas_t *c, cgl_rect_t r, uint8_t radius);
+void cgl_canvas_frost(cgl_canvas_t *c, cgl_rect_t r, uint8_t radius,
+                      cgl_color_t scrim, uint16_t scrim_alpha_q8);
+```
+
+`CGL_CFG_BLUR_PASSES` (3) horizontal passes followed by as many vertical ones, each a true box average over `2r+1` samples with a sliding-window accumulator: one add and one subtract per pixel per pass. It runs **in place**, with a `2r+1` sample ring on the stack, so it allocates nothing and needs no scratch buffer. It blurs *what is already drawn inside `r`* and treats `r`'s own edges as the end of the world, which is the useful reading for a frosted panel and also means the result is stable when the panel moves.
+
+Two implementation traps are worth recording, because both were hit while this module was being written and both produce plausible-looking output:
+
+**The average must be per channel.** RGB565 packs the three channels side by side in one integer with no carry room between them, and a division is a carry. Averaging the *packed* value puts the red field's division remainder into the green field: one white pixel averaged over 3x3 came out as `(0xFFFF + 4) / 9 = 0x1C72`, whose green channel is 35 instead of 7. On a real scene the total green ink was 1814 where the input held 63 -- the blur **created** ink, and the picture still looked like a blur. `cgl_blur.c` keeps three channel sums and multiplies by `65536 / n` (a reciprocal computed once per pass, with the round-to-nearest offset that also makes a constant field exactly invariant -- a truncating average would lose one LSB per pass, three per blur, and the "slightly darker rectangle" would be blamed on the screen).
+
+**The vertical passes are confined to the band.** All the horizontal work is exact, because a row is complete in the buffer. A vertical window reaching above or below the band is found nowhere to read, so it is clamped at the band edge instead. The measurement in `blur_test`, comparing a per-band render against the same scene blurred on a full-height canvas:
+
+| Scene | Largest green-channel difference (of 63) |
+|---|---|
+| A hard vertical edge (detail along x only) | **0** -- identical, because the vertical average of a field that is constant down a column is the identity |
+| A hard horizontal edge (detail along y only) | **19** |
+| A dot grid (detail in both directions) | **10** |
+
+So a field that varies only horizontally blurs *identically* whether it is done band by band or all at once, and detail along y is what the limit costs. In practice:
+
+* a frost **one band tall or less** is exact;
+* a taller frost over a smooth background (a colour ramp, a flat fill -- the usual case for a panel over a page) looks right, because the vertical component only ever averages rows it really holds;
+* a taller frost over high-contrast detail (text, a photo, a dot pattern) reads as horizontal streaking, because each band's vertical component starts over;
+* raising `CGL_CFG_BAND_H` makes the exact case proportionally taller, at the cost of `CGL_CFG_BAND_H x width x 2` bytes per band buffer (the trade-off documented in `cytgl_config.h`).
+
+`cgl_blur_band_clipped()` counts every call whose vertical window was cut by a band boundary rather than by the rectangle's own edge, so "the frost looks striped" is a number before it is an investigation. `cgl_blur_rejected()` counts the calls that were refused: a radius above `CGL_CFG_BLUR_MAX_RADIUS` (the sample ring is a stack array of that size), a pixel blur asked for while a warp is installed (under a warp "the pixel above this one" is not the neighbour the window thinks it is, so the blur would smear along the deformation), or a soft disc of radius 0.
+
+`cgl_canvas_frost()` is the blur plus a translucent scrim, in one call so that the two cannot be applied to slightly different rectangles. The scrim is what makes it read as glass rather than as a smudge: a blur alone leaves the background at full contrast.
+
+### 23.4 The Shadow Widget
+
+```c
+typedef struct
+{
+    cgl_widget_t base;
+    cgl_rect_t caster;   /* the shape casting the shadow, screen coordinates */
+    cgl_color_t color;
+    int16_t dx, dy;
+    uint16_t alpha_q8;
+    uint8_t spread;
+    uint8_t feather;
+    int16_t round;       /* > 0: cast by a disc of this radius instead of the rect */
+} cgl_shadow_t;
+
+cgl_rect_t cgl_shadow_extent(const cgl_shadow_t *s);
+void cgl_shadow_set_caster(cgl_shadow_t *s, cgl_rect_t caster);
+```
+
+A shadow is drawn *outside* the frame of the widget that casts it, and every widget has `CGL_WF_CLIP` set by default -- the tree walker sets the canvas clip to the frame before calling `draw`, so a panel physically cannot paint a shadow around itself. Giving the panel the shadow would mean clearing the clip flag, which would then also stop it clipping its **children** to its own box: trading a correct container for a decoration. So the shadow is a widget of its own, drawn as an earlier sibling:
+
+```c
+/* The shadow must come first among the siblings: draw order is insertion order. */
+cgl_shadow_init(&card_sh, "card_sh", frame, 5, 7, 2, 12, CGL_RGB565(0, 0, 0), 170u);
+cgl_panel_init(&card, "card", frame, CGL_RGB565(232, 236, 245), CGL_RGB565(120, 140, 180));
+cgl_widget_add_child(&root.base, &card_sh.base);
+cgl_widget_add_child(&root.base, &card.base);
+```
+
+That split makes the shadow widget the natural owner of the two pieces of bookkeeping a shadow needs and a panel does not:
+
+1. **Culling.** The walker culls with the widget's frame, so a shadow whose frame were the caster's box would vanish in the bands that contain nothing but the halo. This widget's frame is therefore always the **whole reach** of the shadow (`cgl_shadow_extent()`), recomputed by every setter. `blur_test` draws one into a band that holds nothing but halo and counts the pixels.
+2. **Damage.** `cgl_widget_invalidate()` only reports `w->frame`, so moving a shadow marks the union of the old and the new extent as damaged -- which is what makes the bands under the *old* halo repaint the background that was showing through it. Marking only the new extent leaves a ghost of the previous shadow behind, the classic "a shadow that does not come off".
+
+The frame is **derived**; a page must move the shadow with `cgl_shadow_set_caster()` (usually from the same place it moves the widget the shadow belongs to), never with `cgl_widget_set_frame()`. Its `event` is `NULL`, so it never consumes input: an event that lands on the halo still reaches the widget behind it in the dispatch order. (`cgl_widget_hit_test()` does report it for a point in the halo, which is a statement about visible pixels, not a mistake.)
+
+### 23.5 Choosing Between Them
+
+| You want | Use |
+|---|---|
+| A card, menu or dialog that floats above the page | `cgl_shadow` behind a `cgl_panel` |
+| A round action button with a round shadow | `cgl_shadow` + `cgl_shadow_set_round()` |
+| A soft glow, a feathered highlight | `cgl_canvas_fill_rect_soft()` in a small custom widget |
+| A frosted panel over a smooth background | `cgl_canvas_frost()` |
+| A frosted strip one band tall (`CGL_CFG_BAND_H`) | `cgl_canvas_frost()` -- exact |
+| A frosted area taller than one band over high-contrast detail | `cgl_canvas_frost()` and read `cgl_blur_band_clipped()`; or raise `CGL_CFG_BAND_H` |
+| A blurred edge on a shape that is not a rectangle or a disc | `cgl_canvas_fill_rect_soft()` with a large feather, or a custom rasteriser using `cgl_canvas_pixel_blend_q8()` |
+
+## 24. Programmable Particles: The Screen-Space Emitter
+
+### 24.1 Why a Second Particle Module
+
+`cgl_particles` (15.5) is a **scene**: 500 particles of one fitted 3D Logo, one burst, an orbiting perspective camera, a depth sort and a reciprocal table, tuned until one effect looked right. `cgl_emitter` is a **source**: a small descriptor that keeps producing particles in screen space, with no camera and no depth. Fire, smoke, sparks, a press ripple.
+
+Two particle systems in one library is normally a smell, so the decision is worth recording. The three things this module adds are
+
+1. a per-particle **colour and alpha**, driven by the particle's own age;
+2. emission **over time** -- a rate, not one burst;
+3. a **collision**: a particle can hit something and be told what to do;
+
+and each of them lands on an invariant of `cgl_particles` that is published rather than incidental:
+
+| The invariant | What it costs to break it |
+|---|---|
+| The particle is **12 bytes**, with a `_Static_assert` and a WARNING saying so | The smash page overlays its storage with the physics world and sizes that overlay from `CGL_PARTICLES_STORAGE_BYTES()`. An age carried independently of the remaining life -- which a *variable* lifetime needs -- costs a byte there, and a byte on 500 particles grows a buffer that was fitted with 2.4 KB of BSS to spare by 17 % |
+| The world is **Q8.8 in a +-120 px window**, gated by a compile-time assert against the Logo grid | Screen space needs the whole panel *plus* room for particles to leave it, i.e. the opposite of "resolution matters, reach does not" |
+| There is **no emission at all**: the cloud is built once and one `hit` byte releases particles | A rate is state in the emitter rather than in the particle, so it *could* be added -- but the effect around it is one burst of one Logo, and the moment it grows a rate it stops being that effect |
+| There is **no screen-space geometry** | The collision the plan wants is against a floor line or a button. Those do not exist in the fitted 3D world at all |
+
+So they stay separate, with different formats, different pools and one thing in common: the house rules. Integer only, no heap, no static storage, nothing but the C standard library in the engine half, a counter for every silent failure, and a note next to every non-obvious choice.
+
+The emitter speaks **Q12.4**, the same format as `cgl_phys2d` -- which is not a coincidence but a feature: a page can hand a particle's position to a rigid body, or the other way round, without a conversion, which is exactly the "drag a body with your finger and let sparks come off it" case.
+
+### 24.2 The Descriptor, and the All-Zero Trap
+
+```c
+typedef struct
+{
+    int32_t ox_q4, oy_q4;        /* spawn origin, Q12.4 screen px             */
+    uint8_t shape;               /* POINT / RECT / DISC                       */
+    int16_t shape_w_q4, shape_h_q4;
+    uint8_t dir_a;               /* the cone's centre, 0..255 = one turn      */
+    uint8_t cone_a;              /* its half angle: 0 = a beam, 128 = all ways */
+    int16_t vmin_q4, vmax_q4;    /* launch speed range, Q12.4 px per step      */
+    uint8_t life_min, life_max;  /* lifetime range, in logical steps           */
+    uint16_t rate_q8;            /* particles per 256 logical steps            */
+    int16_t ax_q4, ay_q4;        /* constant acceleration, Q12.4 per step^2    */
+    int16_t turb_q4;             /* per-particle acceleration jitter           */
+    uint8_t drag_shift;          /* `v -= v >> drag_shift`; 0 = none           */
+    uint8_t size, draw;          /* painter: dot size / glow radius, and mode  */
+    cgl_emitter_stop_t stop[CGL_EMITTER_RAMP_STOPS];
+    uint8_t stop_count;
+    uint16_t flat_color, flat_alpha_q8;
+} cgl_emitter_desc_t;
+```
+
+Plain data, **no pointers**: a page can put a preset in flash and install it in one call (`cgl_emitter_set_desc()`), which is why the descriptor is a struct rather than twenty setters. The two fields a page *does* change every frame -- where the nozzle is and how far the tap is open -- have setters that write into the descriptor rather than into a second copy (`cgl_emitter_set_origin()`, `cgl_emitter_set_rate()`).
+
+`cgl_emitter_desc_default()` fills the reference "spark" preset, and calling it first matters more than it sounds: **the all-zero struct is not a valid descriptor**. `life_max == 0` and `vmax == 0` are both refused, so a zeroed descriptor presents as "the emitter does not work" with no picture and no counter to point at it.
+
+`cgl_emitter_set_desc()` **validates and refuses** rather than repairing, and refuses without changing the live descriptor. The refusals each have a "helpful" repair that produces a picture subtly not the one that was asked for, and none of them is visible in a screenshot:
+
+| Refused | The repair that would have hidden it |
+|---|---|
+| `life_min == 0` or `life_max == 0` | Every particle is born dead |
+| `life_max < life_min`, `vmax < vmin` | An empty range: sometimes one particle, sometimes none |
+| A negative `vmin` | A negative speed is a *direction*, and the direction is the cone's job -- silently it reverses the slow half of the cloud |
+| `DISC` with a radius below 1 | A disc emitter that emits from a point: "why does the shape do nothing" |
+| `size` outside 1..7 | The painter draws 0 px dots, or a "spark" forty pixels wide |
+| `drag_shift > 15` | The drag annihilates the velocity in one step |
+| A ramp that is not strictly ascending | A duplicate `t` is a zero-width segment (a division by zero), and a reordered ramp is a ramp whose colours are in a different order from the one the page wrote down |
+
+### 24.3 The Rate, and the Lifetime
+
+The rate is **particles per 256 logical steps**, honoured by a fractional accumulator:
+
+```
+acc += rate;  n = acc >> 8;  acc &= 255;
+```
+
+256 is one particle per step, 64 is one every four, 0 is "the tap is closed" (the particles already out there keep flying and ageing, which is what closing a tap should look like). The rate is **exact on average** -- 64/256 over sixteen steps is exactly four particles, not "roughly one every three or four" -- and that exactness is the point: a rate that wobbles is a fire that flickers.
+
+`cgl_emitter_emit(e, n)` is the explicit form next to it, and the two are not redundant: a rate is a *source*, a burst is an **event** ("the button was pressed, throw twelve particles at the finger"). A burst's particles are **placed, not integrated**, so the frame that draws them draws them exactly at the burst point.
+
+The step order follows from that, and is worth stating because it is not the obvious one:
+
+1. **simulate** the particles that already exist -- drag, acceleration, move, collide, age, reap;
+2. **spawn** the new ones from the accumulator.
+
+Simulate-then-spawn means a particle born this step sits at its spawn point with full life when the frame is drawn (integrating it in the same step would move it before it was ever seen), and it means a slot freed by a death in step 1 is available to the rate in step 2 -- so a pool that is exactly full runs at *exactly* the rate instead of dropping every other spawn.
+
+A particle stores `life` (steps left) and `span` (steps at birth). The age is then `span - life`, so the colour ramp needs no third field, and the progress is
+
+```
+t = (span - life) * 255 / (span - 1)
+```
+
+with the denominator **`span - 1` and not `span`**. That is what makes the last live step land on exactly 255; with `span` it lands on 254, and a fade-to-zero ramp then dies at 0.4 % opacity -- for a long-lived particle, at 20 %. "It fades most of the way and then pops" is not a bug report anyone connects to a denominator.
+
+### 24.4 The Colour Ramp Over Life
+
+A ramp is up to `CGL_EMITTER_RAMP_STOPS` (4) stops of `(t, colour, alpha_q8)`, walked in ascending `t`; past the last stop the last stop **holds** (a ramp that ends at t = 200 goes flat for the last fifth, which is what "the smoke is grey by now" means -- wrapping back to the first stop would relight every particle just before it died). `alpha_q8` is the framework's own 0..256 Q8 opacity, the one `cgl_canvas_fill_rect_blend_q8()` speaks, so "this particle is 40 % opaque" is the number 102 and not a second scale.
+
+The interpolation is **per channel**, and this is not a style choice. RGB565 packs three fields into one `uint16_t` with no carry room between them, so interpolating the packed word mixes them: a red -> blue ramp at its midpoint comes out with a **green channel of 32** where the answer is 0, because the difference of the two endpoints borrows across the field boundary. It is the same failure as the packed box-blur average documented in 23.3 (where the blur *created* ink), and it is pinned by an assertion with **no tolerance at all**.
+
+### 24.5 The Collider and the Callback
+
+```c
+void cgl_emitter_set_collider(cgl_emitter_t *e, cgl_emitter_box_t box, uint8_t mode,
+                              uint16_t restitution_q8);
+void cgl_emitter_set_collide_cb(cgl_emitter_t *e, cgl_emitter_collide_fn fn, void *ctx);
+
+uint8_t fn(void *ctx, cgl_emitter_particle_t *p, uint8_t tag);   /* the callback */
+```
+
+**One** axis-aligned region, three modes, four answers. The region exists because "something particles land on" is 90 % of the use and because having the *engine* do the containment test means the callback is never reached when nothing is near -- the common case costs nothing.
+
+| Mode | With no callback | With a callback |
+|---|---|---|
+| `OFF` | Nothing is tested | -- |
+| `SOLID` | The engine reflects the velocity about the face the particle came through, scaled by `restitution_q8` | The callback decides; `BOUNCE` gets the engine's resolution |
+| `TRIGGER` | The crossing is counted and nothing else ("is my smoke reaching the vent?" is a number) | The callback decides; the region never moves the particle, but the callback may rewrite its velocity (a wind zone) |
+
+The callback's four answers are `IGNORE` (let it continue -- the only answer in `TRIGGER` mode that means **"ask me again next step"**, which is what a continuous field wants), `BOUNCE`, `STICK` (stop dead and never be tested again) and `KILL`. `tag` is the emitter's tag, set with `cgl_emitter_set_tag()` and written into every particle at birth, so one callback can serve a fire, a plume and a fountain at once and still tell them apart.
+
+Three things about the resolution are worth knowing, because all three are invisible in a screenshot:
+
+**The face is chosen by the direction of travel, not by proximity.** The obvious rule -- reflect about the nearest face -- is wrong for exactly the case that matters. Consider a floor plank 8 px tall (128 Q12.4 units) and a particle that lands with its centre 64 units inside it, moving down at 6 px a step: the nearest face at that moment is the **bottom** one (63 units away against 64), so the rule ejects the particle *downwards*, through the floor, and leaves it shivering underneath. Restricting the candidates to the faces the particle could have entered through (moving down can only have come in the top face) makes the choice right at any speed. `emitter_test` places the particle at exactly that 64/63 split and asserts the **side**, not the formula.
+
+**Reaching the surface is not the same as stopping.** With `restitution_q8 = 128` a particle loses half its speed per bounce, and half of 1/16 px per step is never zero: a spark that does not settle shivers on the floor for the rest of its life. Below a threshold (24 Q12.4, 1.5 px per step) the particle is parked and marked `CGL_EMITTER_PF_RESTING`.
+
+**There is no continuous collision detection.** The test is containment of the new position, one step at a time, so a particle that travels further in one step than the region is thick can pass straight through it -- a 4 px plank and a 16 px/step spark is exactly that case. Both ways out are one line: make the region thicker than the fastest particle's per-step travel, or lower `vmax_q4`. A swept test would cost the whole pool a per-step sweep for a case a page can always avoid by choosing a sensible speed.
+
+A **resting** particle stops being integrated and stops being tested against the collider, but it still ages -- so a settled spark still fades out. The optional cull box (`cgl_emitter_set_bounds()`) is checked **before** the collider, which matters: a page that culls to the panel and puts the floor just below it reaps every spark one step before it lands, and "the sparks fall, vanish, and nothing says why" is one line away.
+
+### 24.6 The Painter
+
+```c
+uint16_t cgl_emitter_view_draw_band(const cgl_emitter_t *e, cgl_canvas_t *c,
+                                    int16_t band_y0, int16_t band_y1);
+```
+
+One call per band, in increasing band order. There is no depth sort and no z-buffer because there is no depth: the pool is painted in order, so a later particle covers an earlier one, which is exactly right for a burst.
+
+Each particle's look comes from `cgl_emitter_particle_look()` (the ramp sampled at the particle's own age) and its shape from `desc.draw`:
+
+| `draw` | What it costs |
+|---|---|
+| `CGL_EMITTER_DRAW_PIXEL` | One blended pixel. A fine drizzle |
+| `CGL_EMITTER_DRAW_DOT` | A `size` x `size` blended square. A spark |
+| `CGL_EMITTER_DRAW_GLOW` | A soft round glow of radius `size`, via `cgl_canvas_disc_soft()` (23.2). One square root per particle: for a handful of embers, not for 128 sparks |
+
+Two decisions in the painter are load-bearing. **Per-particle alpha rules out `cgl_canvas_dot()` and `cgl_canvas_pixel()`**: those are opaque byte stores and do not consult the canvas' ink alpha (see the field comment in `cgl_canvas.h`), so a fade drawn with them pops instead of fading. The blended doors (`fill_rect_blend_q8`, `pixel_blend_q8`, `disc_soft`) take the alpha as an **argument**, so there is no canvas state to set and restore per particle. And a particle whose alpha rounds to **0 is skipped entirely**, which is what makes an end stop of alpha 0 a real fade-out rather than a fade plus a write of the background colour.
+
+The band cull carries the particle's own reach as the margin, not zero: a 3 px dot whose centre is one row above the band still has a row inside it, and dropping it leaves a seam every `CGL_CFG_BAND_H` rows -- the defect the particles painter shipped with once, and `emitter_test` pins both halves of it (a straddling dot is drawn, a dot three rows away is not).
+
+### 24.7 Choosing Between `cgl_particles` and `cgl_emitter`
+
+| You want | Use |
+|---|---|
+| Fire, smoke, sparks, a press ripple, a spell effect | `cgl_emitter` |
+| A few particles thrown from a UI element on an event | `cgl_emitter_emit()` |
+| Particles that land on a floor, light up a button, or react to anything | `cgl_emitter` + a collider (and a callback if the answer is more than "bounce") |
+| A particle whose colour changes as it ages | `cgl_emitter` (per-particle ramp) |
+| One frozen cloud of a 3D model seen by a camera that **orbits** | `cgl_particles` |
+| A depth-sorted cloud where near particles must cover far ones | `cgl_particles` |
+| 500 particles in one frame, with a per-round storage overlay | `cgl_particles` |
+| Sub-pixel camera motion at 1/256 px | `cgl_particles` (Q8.8) -- the emitter's 1/16 px is plenty for a particle, not for a camera |
+
+### 24.8 Cost
+
+| | Reference configuration |
+|---|---|
+| Pool | `CGL_EMITTER_MAX = 128` particles x 16 B = **2048 B**, on caller storage (`cgl_emitter_storage_t`) |
+| Per emitter, on top of the pool | the descriptor (about 100 B, most of it the ramp), the collider, the accumulator and seven counters |
+| Static storage owned by the module | **none** |
+| The pool is **not** shared with `cgl_particles` | Different record, different format: 16 B Q12.4 screen space against 12 B Q8.8 world space. Two effects that are never live at once can overlay the two pools by hand with a `union` |
+| Firmware, this repository's demo | `cgl_emitter.c` 4030 B of text plus `cgl_emitter_view.c` 344 B, both **entirely dropped by `--gc-sections`** (0 symbols survive linking) because the demo does not call into them: the effect costs **zero bytes** unless an application asks for it |
+
+---
+
+## 25. Physics Extensions: A World Clock and Distance Constraints
+
+The `cgl_phys2d` chapter (section 15.3) describes **what a world contains**: bodies, the 2.5D vertical axis, and the bridge that hands the positions to `cgl_iso2d`. This chapter is about the two things the module grew afterwards, and they are both about *the world as a whole* rather than about a body:
+
+* a **per-world time scale** — the world can be slowed down or stopped, in whole sub-steps;
+* **distance constraints** — two bodies can be tied together, either by a spring (a force) or by a link (a positional solve).
+
+Both are opt-in and both cost nothing when unused, which is the module's standing rule.
+
+### 25.1 The world owns its own clock
+
+`cgl_clock` (chapter 12) is the framework's single clock and it already answers "how many fixed logic steps does this frame run". So a second clock needs a reason.
+
+The reason is that **this module is framework-free**. `cgl_phys2d.c` includes `<stdint.h>`, `<stdbool.h>` and nothing else; its whole promise is that it works next to a different toolkit, or with no toolkit at all (section 15.2, and the standalone build in 15.8). A world that asked `cgl_clock` how slow "now" is would break that promise on its first line.
+
+The two clocks also answer different questions, and the difference is not academic. `cgl_clock` schedules **the frame**: it owns dt, the step count, the FPS window and the tween domain. A world's time scale is a property of **that world** — a background world can keep running while a foreground one is frozen, which is the shape "bullet time" actually needs and which a single global clock cannot express.
+
+**Two entry points, and why it is not one**
+
+| API | Meaning |
+|---|---|
+| `void cgl_phys2d_step(cgl_phys2d_t *w)` | exactly one simulation **sub-step**. Ignores the time scale |
+| `uint8_t cgl_phys2d_advance(cgl_phys2d_t *w)` | one **frame** of scaled time: feeds the accumulator and runs 0 or 1 sub-steps. Returns how many ran |
+
+The design that looks tidier — make `step()` itself the gated one — is the one that breaks something. The rest of the module is built on **"one call = one integration"**: `cgl_bounce_pre_step()` / `cgl_phys2d_step()` / `cgl_bounce_post_step()` is the documented order (see `ext/cgl_bounce.h`), and `cgl_debris` is documented around the same contract, which is exactly why gravity and the walls sit *outside* the module. If `step()` could run zero times, then applying gravity once per frame while the integrator runs once per two frames is not half speed — it is **double gravity**. Keeping "one call, one integration" literally true and adding a scale therefore needs a second entry point.
+
+The practical rule that follows:
+
+* a world whose per-frame work is all **inside** the module (collisions, the launch hop, constraints) should be advanced with `advance()`;
+* a caller that wraps **its own** per-step work around the integration (the gravity ball, the shatter scene) keeps calling `step()` and owns the accumulator itself — the module cannot know that a wrapper exists. The reference implementation of that pattern is the bullet-time page, which does it for `cgl_particles` (`examples/common/App/app_page_bullet.c`, and section 15.5).
+
+### 25.2 The accumulator
+
+```c
+accum += scale;                       /* once per frame, Q8 */
+while (accum >= 256) { accum -= 256; step(); }
+```
+
+The scale is **Q8**, and it is **closed at 256**: `cgl_phys2d_set_time_scale()` clamps anything above real time and counts the clamp. This is a slow-motion knob, not a fast-forward one — a scale above real time would make one frame run more than one sub-step, and with it every "one frame, one integration" statement in this chapter. Because of the closure the loop runs **at most once**, which is what makes the default case exactly a `step()`.
+
+What that buys, all of it asserted in `phys2d_time_test`:
+
+| Property | Why it matters |
+|---|---|
+| After `F` frames at scale `s`, exactly `s*F/256` sub-steps | The accumulator is integer, so the long-run rate is the scale with **no drift**. At 128 the pattern is 1,0,1,0; at 200 it is 0,1,1,1,0 -- the test checks that literal pattern, so it is not "the same formula twice" |
+| At 256, `advance()` is **byte-identical** to `step()` | 200 frames of a colliding scene, compared with `memcmp`. It is what lets a page swap one call for the other without re-tuning anything, and it is why the default is real time rather than "off" |
+| At 0, a world is byte-identical to one that was never stepped | And `step` does not move, so `cgl_iso2d`'s per-step stamp does not change and a frozen scene is not re-sorted 43 times a frame |
+| Positions follow the sub-step count exactly | There is no fractional position anywhere: at half speed, 100 frames move a body by exactly `50 * vx` |
+
+**`cgl_phys2d_reset()` zeroes the accumulator and puts the scale back to real time.** The first half is the bullet-time page's own lesson (a remainder carried across a rebuild makes the new round start fractionally advanced); the second half is about the fact that a world has no separate init call. `0` already means "frozen", so a reset that left the field alone would make a static, zero-initialised world that was reset and then advanced sit perfectly still, with nothing in the code saying why. `cgl_clock_reset()` keeps its configuration because `cgl_clock_init()` is where that configuration is chosen; `cgl_phys2d_reset()` is both functions, so it also has to choose.
+
+### 25.3 Soft springs
+
+A constraint is a **pair**, and the world already has the two things a pair needs: a pool with stable indices, and a positional correction that knows what a kinematic body is. What was missing is the list of pairs — so that is all `cgl_phys2d_spring_t` adds (10 bytes, and the pool is `CGL_PHYS2D_MAX_SPRINGS`, default 0).
+
+Where it runs in the step is not arbitrary:
+
+```
+springs (forces)  ->  integrate  ->  broad phase  ->  contact solve  ->  springs (links)  ->  launch
+```
+
+Soft springs edit **velocities before the integrator reads them** — the spring is an acceleration, and the step integrates it with the same semi-implicit Euler order as everything else in the file. Rigid links edit **positions after the contact solve**, because a positional projection has to see the final positions of the step; that also makes a link win over a contact for the step it is solved in.
+
+**Three choices in the prologue**
+
+* **`d2 == 0` is skipped, not given an arbitrary axis.** The contact solver *does* pick `(1,0)` for coincident circles, because two overlapping bodies must be separated. A spring at zero length has no direction to pull along, and inventing one would make the first frames of a well-formed scene depend on a tie-break. A constraint is allowed to be undefined; a contact is not.
+* **`err == 0` touches nothing at all** — which is what lets the test assert that a satisfied constraint is a byte-for-byte no-op.
+* **the split is by inverse mass, and the second share is a subtraction, not a second division.** Two truncated divisions need not add up to the total, so the relative motion would depend on the rounding of the split: the same spring would behave differently depending on whether its far end happened to be an anchor or another body, and a rigid link would creep by a unit every few steps. Computing the first share and giving the second end `total - share` costs one division instead of two and makes the relative change **exactly** the requested amount.
+
+**Where "the spring explodes" comes from.** A soft spring is an explicit force integrated by the same symplectic Euler step as everything else, so its stability is a fact about that integrator. With `s` the stretch and `v` the relative normal speed, `v += k*s` then `s += v` gives
+
+```
+s(n+2) + (k - 2)*s(n+1) + s(n) = 0
+```
+
+whose roots have modulus 1 exactly while `0 <= k <= 4`. In the field's units (`k = k_q8 / 256`) that is
+
+```
+k_q8 <= 1024        (4.0)
+```
+
+and it is the same bound for an anchor as for two dynamic bodies precisely because of the inverse-mass split: `k_q8` names the **constraint's** stiffness, not the pair's reduced mass. Past the bound the oscillation grows until `cgl_phys2d__clamp()` catches it per component — which does not save it, it just turns a blow-up into a body pinned at 8 px per step. Above about 1024 the honest answer is `CGL_PHYS2D_SPRING_RIGID`: an inextensible link is a positional problem, not a stiff force.
+
+**One boundary worth knowing, found by the test.** The equivalence above is exact *below the velocity ceiling*. `CGL_PHYS2D_MAX_VELOCITY` bounds each **body**, and a two-body spring splits the same relative speed into two halves, so it has twice the relative headroom of an anchored one. `phys2d_spring_test` therefore tracks the peak speed and asserts that nothing reached the ceiling, which turns "bit-identical" into a claim with a checked precondition instead of a claim that quietly holds only sometimes.
+
+### 25.4 Rigid links
+
+`CGL_PHYS2D_SPRING_RIGID` replaces the force with a positional projection, and `k_q8` / `damp_q8` are then not read at all. A rigid link is **two** statements, not one:
+
+1. the distance *is* the rest length — one relaxation pass moves the two ends along the link by inverse-mass shares;
+2. the relative speed **along** the link is zero — the same shape as a fully inelastic contact, along the link instead of along a contact normal.
+
+Solving only the first is the mistake that makes a "rigid link" behave like a rail with no rails: a body given a sideways velocity is carried outwards by the position projection, its velocity ends up radial, and it simply parks itself at the end of its arm. With both statements the link is a **pendulum** — measured: a 40 px link with a 2 px/step tangential velocity holds its radius within 2 px over 400 steps and sweeps a full circle, i.e. it really orbits and the radius does not creep.
+
+One relaxation pass, deliberately. Iterating until convergence needs a tolerance, a loop bound, and a story about non-convergence, for a module whose whole per-step budget is a few hundred microseconds. The consequence is stated rather than hidden: a link holds at the end of each step, and a third body pressing on one end can push it off the rest length again on the next one.
+
+Because the positional solve runs *after* the contact solve, a link **wins over a contact for that step** — `phys2d_spring_test` puts a third body exactly on top of a linked one and asserts that the link is satisfied at the end of the step.
+
+### 25.5 What a link can and cannot build
+
+**A dumbbell.** Two bodies joined by a rigid link is the closest thing this circle-only world has to a capsule: two discs whose centres stay a fixed distance apart, each colliding on its own.
+
+**A drag-to-pointer.** There is no "grab" API, and there does not need to be one: a spring from the grabbed body to a **kinematic anchor whose position you set to the pointer** is the standard technique, it is three lines, and it gives the lag and the overshoot that make a drag feel physical. The anchor is a body like any other (`CGL_PHYS2D_FLAG_KINEMATIC`), so it takes no impulses and the constraint machinery needs to know nothing new.
+
+**A dumbbell is not a capsule.** A capsule collides along its **whole length**, and two linked discs only collide at their two ends, so a "capsule" built that way is exact for a short, fat one and misses the middle of a long, thin one. That is what chapter 26 fixes — and it is worth reading the two chapters together, because the fix is not "a better broad phase" but the observation that a barrier should not be a body at all.
+
+### 25.6 Cost
+
+| | Reference configuration |
+|---|---|
+| Constraint pool, **default (`CGL_PHYS2D_MAX_SPRINGS == 0`)** | **0 bytes.** The array, the pass, and the helper are all inside `#if`, so `cgl_phys2d_step()` compiles to a **byte-for-byte identical instruction sequence** (verified by diffing the disassembly against the previous revision) |
+| Per constraint | `sizeof(cgl_phys2d_spring_t)` = **10 bytes**, plus `10*N + 2` bytes in `cgl_phys2d_t` when the pool holds `N` |
+| The two observability counters | **8 bytes of `.bss`, unconditionally** — the only cost the default build pays. Measured on the shipped STM32G431 demo: `.text` 73536 (**unchanged**), `.data` 16 (unchanged), `.bss` 32680 -> **32688** (chapter 28 moves the same image to `.text` 75180 / `.data` 16 / `.bss` 32720; see 28.5) |
+| Constraint **code**, when the pool is enabled | `cgl_phys2d.o` grows from 1386 to 2230 bytes of `.text` on Cortex-M4 (`-Os`): about **840 bytes** for the pass, the split helper, the validation and the API |
+| The whole feature when unused | zero bytes of text: the new API symbols are dropped by `--gc-sections`, which is why `.text` is unchanged at 73536 |
+| Enabling 8 constraints on the shipped G431 build | **does not link**: `region 'RAM' overflowed by 16 bytes`. The reference MCU has 80 bytes of RAM free, and the pool wants 84. That is not a defect to work around, it is the answer to "why does this default to 0": a project that wants constraints has to free RAM first (`CGL_PHYS2D_MAX_BODIES`, `CGL_PARTICLES_MAX`, or `CGL_CFG_BAND_H` are the three levers, in that order of pain) |
+
+The module's standing rule for a new feature is "unused costs nothing", and it is worth being precise about which half of it this chapter keeps: **code** is 0 bytes when unused (measured, not asserted), and **two counters are 8 bytes** whether or not anyone asks. That is the price of the rule that every silent failure gets an observable counter, and it is paid once, not per feature.
+
+---
+
+## 26. Static Capsules: Walls That Never Enter the Broad Phase
+
+Chapter 25 ended on a shape this world could not have: a true capsule, one that collides along its whole length. Section 25.5 gave the reason and it is a real one — the broad phase registers a body in exactly **one** 8 px cell, and a segment spanning several cells would be offered to the narrow phase once per shared cell, with no way for the 5-neighbour forward scan to reject the duplicates.
+
+The way out is not a better scan. It is to notice that the grid exists so that *bodies* can find each other, and that a barrier is not one of the things looking. A level has a handful of walls, not five hundred, so a capsule is **not a body at all**: it is a second, tiny pool of static shapes, and its pass is a plain loop over the bodies behind an exact AABB reject. The duplicate problem does not get solved; it stops existing.
+
+### 26.1 Why a capsule is not a body
+
+Two reasons, and both are structural rather than "it was easier that way":
+
+1. **It would need a rotation it cannot have.** Bodies here have infinite moment of inertia — they never rotate (`cgl_phys2d.h` says so at the top). A *dynamic* capsule struck off centre would therefore have no angular response to give; it would be a circle with a strange collision volume. A capsule that is **static by construction** is the shape this world can be honest about.
+2. **It cannot go into the grid** — the paragraph above. The knob's own documentation calls it "the walls of a level" rather than a budget to grow, precisely because the pass is `O(bodies)` per capsule: a handful is free, a hundred is a design that wants a different engine.
+
+Leaving the grid buys a property, not just a cost: a circle/capsule pair is offered to the narrow phase **exactly once** per step, with no dedup bookkeeping at all, because a body lives in exactly one cell and the pass visits it once per capsule. And it buys something else that matters more in a project this size: **not one byte of the existing broad phase, its 8 px cell tuning, or the `_Static_assert` reference-geometry gates in `cgl_phys2d.h` had to change.** A feature that forces a re-derivation of the tuning is a feature that re-tunes the whole simulation.
+
+### 26.2 The three nearest features, and why the foot is never built
+
+The closest point of a segment to a point is one of exactly three things, and which one it is decides the contact normal:
+
+| Projection of the body onto the segment | Nearest feature | Normal |
+|---|---|---|
+| before P0 (`dot <= 0`) | the end cap | from P0 to the body (a circle contact) |
+| after P1 (`dot >= len2`) | the other end cap | from P1 to the body |
+| in between | the interior | the segment's own **perpendicular** |
+
+Only the third case needs the projection, and it is worth noticing what it does **not** need: the foot's *position*. A contact needs a direction and a depth, nothing else, so no code in `cgl_phys2d__capsule_hit()` ever forms `p0 + t*(p1-p0)`. That is not a micro-optimisation — in Q12.4 the fraction `t` costs `dot * 256` in an `int32_t`, which **overflows for any segment longer than about 180 px**, i.e. for every full-width wall. For an interior contact the normal *is* the perpendicular, so the code takes it from the cross product (`cross = dx*py - dy*px`, whose sign also says which side of the line the body is on) and computes the depth as `|cross| / len`. Both quantities are in hand without a projected point, and the geometry is therefore exact rather than rounded through a Q8 unit vector.
+
+A zero-length segment is **not** a degenerate case to reject: it is a circle, which is exactly what a caller who passed `P1 == P0` asked for, and it falls into the end-cap path with both ends the same.
+
+### 26.3 A wall is a kinematic circle, numerically
+
+`phys2d_capsule_test` asserts that a `P1 == P0` capsule and a `CGL_PHYS2D_FLAG_KINEMATIC` circle of the same radius produce **byte-identical** bodies over 60 steps. That is a strong claim — it says the wall path and the previously tested circle solver agree impulse for impulse — and making it true required writing the impulse in the contact solver's own impulse form (`j = -vn`, `inv_sum == 256`) rather than the algebraically equal `v -= (vn * n) >> 8`.
+
+The two differ by one Q12.4 unit whenever `vn * n` is not a multiple of 256, because an arithmetic shift rounds towards minus infinity, and one unit per step is *not* negligible: it accumulates into visibly different trajectories. The test failed on the first attempt for exactly this reason, which is the argument for writing the claim down as an assertion instead of as a comment.
+
+Two smaller decisions in the same pass:
+
+- **the positional push runs last among the position solvers** (after the contact solve and after rigid links), because a body visibly *inside* a wall is the artefact a viewer notices, so the wall gets the final say. The cost is the documented one-relaxation-pass trade-off: a rigid link shoved by a wall is stretched until the next step.
+- **kinematic bodies are skipped, not resolved-and-ignored.** The push is weighted by inverse mass and theirs is 0, so it would do nothing to them anyway; skipping says *why* in one line — the wrecking ball ploughs through walls, because it is the thing that does the ploughing — and keeps the two heaviest bodies out of the inner loop.
+
+### 26.4 What it can and cannot build
+
+**A wall, a bumper, a lane divider, a ramp in plan view.** Anything whose shape is "a thick line" and which the level does not want to move. The test suite's last word on this is a closed box of four capsules holding twelve bodies for 600 steps with the "no body is inside a wall at the end of any step" invariant checked **every** step, not just at the end.
+
+**A barrier that moves.** Set its endpoints again; the next step reads the new pose and pushes out whatever it now covers. That is a **positional** mover: it shoves bodies aside but does not impart its own velocity to them, because a capsule has no velocity to impart (it is not a body and the solver never sees one). A caller that needs momentum transfer wants a moving *ball*, not a moving wall.
+
+**No capsule-vs-capsule contacts.** Two barriers cannot touch each other, and the pass does not look for it: they are static, so a contact between them would have nothing to resolve.
+
+**No z.** Like every other contact in this module, the barrier lives in the XY plane and ignores the 2.5D height. A capsule is an obstacle in plan view.
+
+### 26.5 Cost
+
+| | Reference configuration |
+|---|---|
+| Capsule pool, **default (`CGL_PHYS2D_MAX_CAPSULES == 0`)** | **0 bytes at link time.** Measured on the shipped STM32G431 demo: `.text` 73536, `.data` 16, `.bss` 32688 (chapter 28 moves the same image to `.text` 75180 / `.data` 16 / `.bss` 32720; see 28.5) — the same three numbers chapter 25 ended on. Stronger than the spring case: nothing in the demo calls the capsule API, so `--gc-sections` drops **the API functions and the refusal counter with them** (both appear in the linker map's *discarded input sections* list) |
+| Per capsule | `sizeof(cgl_phys2d_capsule_t)` = **10 bytes**, plus `10*N + 2` bytes in `cgl_phys2d_t` when the pool holds `N` |
+| The API stubs in the **object file** (both configurations) | `cgl_phys2d.o` `.text` 1200 -> 1446 bytes against `HEAD`, and 12 bytes of `.bss` for the three counters. These are the refuse-and-count bodies and they are what a caller would link if it *did* call the API |
+| Capsule **code** with the pool enabled | Cortex-M4 (`-Os`): `cgl_phys2d.o` `.text` 1446 -> **2362** bytes (`+916`), of which `cgl_phys2d_step()` itself grows 1096 -> **1512** (`+416`: the pass and the narrow phase inline into it) and the API, validation and contact helper are **476** bytes |
+| Enabling 6 capsules on the shipped G431 build | links: `.text` 74196, `.bss` 32752 — i.e. 16 bytes of RAM left |
+| Enabling 8 capsules | **does not link**: `region 'RAM' overflowed by 16 bytes` (the same 16 bytes as 8 springs; both pools want 82) |
+| `cgl_phys2d_step()` at pool 0 | **byte-identical** to `HEAD`'s: the `.text$cgl_phys2d_step` section is the same 1840 bytes, compared byte for byte |
+
+The last row is the one the module's rule is really about, and it is checked at the object level rather than argued: at pool 0 the step's machine code did not move by one instruction. The feature is available to a board with RAM to spare (the 6-capsule measurement above says exactly how much), and costs the shipped board nothing at all.
+
+---
+
+## 27. Icons and Lists: The Last Two Widgets
+
+With `cgl_icon` and `cgl_list` the framework's widget set is complete: everything the reference application draws is either a primitive-based widget (`cgl_panel`, `cgl_label`, `cgl_bar`, `cgl_arc`, `cgl_watch`) or one of the six that take input (`cgl_button`, `cgl_slider`, `cgl_toggle`, `cgl_touch`, and now these two). Both of them are answers to a question the earlier five did not ask, and both answers are about **where the data lives**.
+
+### 27.1 An icon is a mask, not a bitmap
+
+There is no room for image assets and no place to put them: a 320x172 RGB565 screen is 110 KB and the reference MCU has 32 KB of RAM for everything. So an icon is a **1-bit mask** -- one bit per pixel, 32 bytes of flash for a 16x16 glyph -- and the colour comes from the widget. That is what makes one asset serve a white icon on a dark header and a grey one on a disabled row, and it is why `cgl_icon_t` has an `fg` rather than a palette.
+
+The storage convention is the **font's**, deliberately and exactly (chapter 17): `byte = row * bytes_per_row + column / 8`, and **bit 0 of each byte is the left-most pixel**. Two reasons for not inventing a second layout: one baker and one reader serves both, and a project that already has an 8x8 glyph table can use it as icons without converting anything.
+
+Scaling is a whole number of pixels per mask pixel, and there is **no resampling**. A smooth upscale of a 1-bit mask has to invent grey levels the asset does not contain, and this framework's answer to "soft edges" is the geometry-based `cgl_blur` family (chapter 23), not a resampler. The cost of a scaled icon is one filled square per **set** bit, so its price is proportional to its ink -- a mostly-empty glyph at scale 8 is cheap, a solid one is not, and `CGL_CFG_ICON_MAX_SCALE` closes the range. An out-of-range scale is **refused and counted** rather than clamped: a caller asking for 0 wants "invisible", which is `cgl_widget_set_visible()`, and silently turning that into 1 would make a typo look like a feature.
+
+The rasteriser is public as `cgl_icon_draw_mask()`. That is not a convenience: `cgl_list` draws a mask in a row it owns instead of owning one `cgl_icon_t` per row (a list of 200 items must not need 200 widgets), and a widget with its own layout should not have to re-derive the bit order. It mirrors `cgl_canvas_pixel_blend_q8()`, exposed for the same reason.
+
+### 27.2 A list's items are not part of the list
+
+A `cgl_button_t` carries its caption (`CGL_CFG_BUTTON_MAX_TEXT` bytes of RAM per button), because a button's text is a property of the button. A list's rows are not: a settings list is a constant table in flash and a file list is built at run time. So `cgl_list_t` holds `const cgl_list_item_t *items` and a count -- **0 bytes of item storage per row** -- and `static const cgl_list_item_t SETTINGS[] = { { "Brightness", &ICON_SUN }, ... };` costs its labels and a pointer, nothing more. The corollary is the rule the gradient pointers in `cgl_button` already follow: **the array must outlive the list**.
+
+The two ways the item set can change are treated differently, and the difference matters:
+
+| | |
+|---|---|
+| `cgl_list_set_items(l, items, count)` with a **shorter** list | **clamps** the cursor and the view into range. A refresh that returns fewer rows is normal, and jumping the cursor to the top on every refresh is the defect this avoids. Clamping is not a refusal: nothing was asked for that cannot be done |
+| with a **NULL** array and a non-zero count | **refused and counted**. "No rows" and "forgot the rows" are different statements, and `count == 0` is how you say the first one |
+
+### 27.3 It scrolls by whole rows
+
+`first` is an item index, not a pixel offset. A pixel offset would need every row redrawn at a fractional position and every row's rect re-clipped, on a renderer whose band is four rows high -- and it would need a tween to avoid looking like a jump, which makes "half scrolled" a state the page can observe. Whole-row scrolling is **exact**: after `first` changes, the list is drawn at a multiple of the row height, always, and there is no tween to have an opinion about (`update` is NULL).
+
+A drag still feels continuous because the finger's travel is accumulated in **pixels** and only the quotient is applied: one row height of travel shows as one row of movement, no matter how many small moves delivered it. And the visible count is `ceil(height / row_h)`, not `floor` -- a 60 px frame holding 16 px rows shows three whole rows and 12 px of the fourth, and that fourth row **is** reachable (it is clipped, not absent). Rounding it away would make the list refuse to scroll to a row whose top the user can already see.
+
+`cgl_list_select()` scrolls the **least** amount that makes the row visible, which is the property that keeps walking a list with up/down still: the view does not move while the cursor is inside the window, and moves by exactly one row when it reaches the edge. The test asserts both halves with exact numbers.
+
+### 27.4 One gesture, two meanings
+
+A touch list has to answer "did the user pick this row or scroll the list", and a finger does both with the same gesture. The rule is the button's rule plus one clause:
+
+- the cursor follows the finger **down**, not up. A list that only reacts on release reads as "the tap did not register" for the ~80 ms the finger is down, which is the whole difference between a list that feels alive and one that does not;
+- `on_select` fires on **release**, and only if the finger stayed inside the row it went down in **and** the total vertical travel stayed under half a row.
+
+So a scroll never picks anything, and a tap that wandered by two pixels still does. Note the deliberate gap between the two thresholds: the *view* moves on a whole row of travel while the *pick* is cancelled at half a row, so between them the finger has committed to scrolling while the picture has not moved yet. That is right -- the picture moves when the finger has earned a row, and the pick is cancelled when the finger has shown its intent.
+
+Two smaller decisions in the same pass: a drag **clamps** at the ends of the list and recovers when the finger comes back, because the anchor is the scroll position at touch-down and not the clamped one; and `drag_y` doubles as "the row the touch went down in", since a gesture that has not scrolled cannot have changed `first` -- which is why the arbitration needs no second field.
+
+### 27.5 Keys are the page's business, touch is the widget's
+
+The framework has no key codes. `cgl_event_t::key` is a raw index ("always 0 on a single-key board"), and what index 3 means is decided by the board port and the page. Inventing `CGL_KEY_UP` here to make the list look self-contained would put a board's key map in the framework -- and overloading `CGL_EV_KEY_DOWN`/`KEY_UP` (which mean *press* and *release* of one key) as "move down" and "move up" would break the single-OK-key board, where the list would move on every key press.
+
+So the list consumes no key events at all (the test asserts that a `KEY_DOWN` comes back unhandled), and offers three functions the page calls from its own `on_event`:
+
+| | |
+|---|---|
+| `cgl_list_move(l, +-1)` | one row down/up; a list with no cursor adopts one first, so the first press lands on a row rather than nowhere |
+| `cgl_list_move_page(l, +-1)` | a screenful, using `cgl_list_visible_count()` -- which is why that function is public |
+| `cgl_list_activate(l)` | "the user pressed OK": fires `on_select` for the current cursor |
+
+`focused` therefore exists because of **appearance**, not input: a focused list draws its cursor as a solid bar and an unfocused one draws it as the framework's half-way mix towards the plain row, the way a desktop list greys its selection when the window is not active. That is the same division of responsibility `cgl_button` describes when it says the page owns the focus flag.
+
+And `on_select` belongs to the user, exactly as `cgl_slider`'s `on_change` does: `cgl_list_select()` never fires it, `cgl_list_activate()` always does. A page that restores a remembered selection on entry must not have its own handler navigate somewhere as a side effect of restoring state.
+
+### 27.6 Cost
+
+| | Reference configuration |
+|---|---|
+| `sizeof(cgl_icon_t)` | **104 bytes** of RAM per icon widget (48 of which is the `cgl_widget_t` base) |
+| An icon **mask** | `width * ceil(height / 8)` bytes, in **flash** -- 32 bytes is a 16x16 glyph. Shared by any number of widgets, copied nowhere |
+| `sizeof(cgl_list_t)` | **160 bytes** per list, **regardless of how many rows it holds**: the rows are the caller's array |
+| A list **item** | `sizeof(cgl_list_item_t)` = 8 bytes on a 32-bit target (a pointer to the text plus a pointer to the optional mask), in flash if the table is `static const` |
+| **Code**, Cortex-M4 (`-Os`, `-ffunction-sections`) | `cgl_icon.o` 689 bytes of `.text`, `cgl_list.o` **2413** -- the list is the second largest widget in the framework (after `cgl_watch`), because the row layout, the scrollbar arithmetic and the touch arbitration are all in it |
+| The whole feature when unused | zero bytes: nothing in the reference application calls either widget, so `--gc-sections` drops them along with `cgl_icon_rejected()` / `cgl_list_rejected()`. Measured on the shipped STM32G431 demo: `.text` 73536, `.data` 16, `.bss` 32688 (chapter 28 moves the same image to `.text` 75180 / `.data` 16 / `.bss` 32720; see 28.5) -- the same three numbers chapters 25 and 26 ended on |
+
+Two counters, and they follow the module rule rather than the widget rule: `cgl_icon_rejected()` and `cgl_list_rejected()` are the "my widget ignored me" numbers, which on the target is a finger press nobody can breakpoint.
+
+---
+
+## 28. Composed Transitions, Mid-Flight Reversal, the Showcase Pages, and a Frame-Budget Measurement
+
+### 28.1 A transition is a descriptor, not an enum
+
+The ten transition classes were already a **product** of two questions -- which way the
+pages move (slide / cover), and whether they move at all or deform (genie / S / fade) --
+and every "and also fade it" added to the enum would multiply that product. Six motions
+times two fade settings is six new `cgl_trans_t` values, six new `duration_ms[]` cells,
+six new `ease[]` cells and six new branches in the layout pass, and `CGL_TRANS_COUNT` is
+the table the navigator pays for **in RAM**, on a board with 80 bytes of it.
+
+So the combination is a **descriptor**, and the fade is a **channel**:
+
+```c
+typedef struct {
+    uint8_t trans;   /* cgl_trans_t: the geometry channel          */
+    uint8_t fade;    /* cgl_fade_t: an INDEPENDENT channel          */
+    uint8_t ease;    /* cgl_ease_t, or CGL_PAGE_FX_KEEP_EASE        */
+    uint16_t dur_ms; /* or CGL_PAGE_FX_KEEP_MS                      */
+} cgl_page_trans_spec_t;
+
+bool cgl_page_nav_request_spec(nav, CGL_NAV_PUSH, page, &spec, arg);
+```
+
+It costs one byte in the running transition and one test in the layout pass, and it buys
+every combination for free: slide + fade, cover + fade, genie + fade. The spec is
+**copied** into the navigator (a caller's descriptor is usually a stack temporary, and a
+request outlives the call by up to one frame).
+
+The fall-through order is unchanged in shape -- the page's own declaration still wins,
+because it is the page that moves and `cgl_page_trans_cfg_t` is the page's statement
+about itself; the spec is the *caller's* statement about this one navigation:
+
+| field | order |
+|---|---|
+| `trans` | page declaration -> **this spec** -> the per-action default |
+| `ease` | page declaration -> **this spec** -> `nav->ease[]` |
+| `dur_ms` | page declaration -> **this spec** -> `nav->duration_ms[]` |
+| `fade` | this spec only (see below) |
+
+WARNING: `fade` has no counterpart on the page declaration, deliberately. Adding one
+would grow `cgl_page_trans_cfg_t`, and **every page object pays for both its `enter` and
+its `leave` cell** -- two bytes per page in the application, for a channel most pages
+never use. A page that wants a fade declares `trans = CGL_TRANS_FADE`, which implies the
+channel; anything richer is composed at the call site.
+
+`CGL_TRANS_FADE` is therefore no longer a *branch*: it is "the channel, on, and no
+motion", which `nav__start()` maps onto `t->fade` in one line. The class's old branch left
+`nav__layout()` entirely, and its behaviour is unchanged down to the pixel -- the midpoint
+of the ramp is still fully opaque, so the page swap still happens where nothing can be
+seen.
+
+### 28.2 A transition can be reversed in flight
+
+For 300 ms after a page starts to arrive, the user can already have changed their mind,
+and the two obvious answers are both wrong: ignoring the press reads as a broken key, and
+finishing the transition before starting a second one plays two animations for one press.
+
+So the navigator **reverses the transition that is running**:
+
+*   the input lock keeps exactly **one hole** -- a `CGL_EV_BACK` while a `PUSH` is in
+    flight (`cgl_page_nav_event()`). Everything else is still dropped, including a BACK
+    during a POP: undoing a POP would mean re-entering a page that has already been
+    destroyed.
+*   the tween is **re-aimed from where it is** back to 0. The geometry is therefore
+    continuous at the flip **by construction** -- the same progress is evaluated by the
+    same function -- which is the property a test can assert with no tolerance at all.
+*   when it reaches 0 the navigation is **undone**, not completed: `nav__abort()` is the
+    mirror image of one branch of `nav__apply()` plus the matching branch of
+    `nav__finish()`. The undo of a PUSH is exactly what a POP does, lifecycle and all:
+    `on_resume(from)`, `on_exit(to)`, then detach and destroy. The undo of a POP is
+    possible precisely because a POP destroys its page only at the **end** of its
+    transition -- which is also why a *completed* POP is not reversible.
+*   `REPLACE` is deliberately not reversible, and the request falls back to the old
+    behaviour (finish, then apply). "Half of a replace" is not a state worth a second
+    code path.
+
+`cgl_page_nav_transitions()` does **not** count a reversal; `cgl_page_nav_reversals()`
+does. That is the answer to "why is my transition count lower than my key presses".
+
+WARNING, and it is worth stating precisely: the **positions** are continuous for any
+curve, but the **speed** is continuous only for `CGL_EASE_LINEAR`. The reverse leg reuses
+the forward curve, so a cubic coming back out is not the mirror of that cubic going in.
+Building the mirror would need a second curve table and a per-curve mirroring rule, to
+remove a kink the eye reads as "it turned around", which is what actually happened.
+
+### 28.3 Why the fade had to be a channel (the band renderer's answer)
+
+A real cross-fade -- blending two pages with varying weights -- needs a second
+full-screen buffer, and this framework does not have one (that is the whole point of band
+rendering). The channel works *with* that: the ramp is a triangle that reaches full
+opacity exactly at the midpoint, so at the moment the visible page is swapped for the
+other one the screen is **the background colour and nothing else**. The swap is not
+hidden by blending; it happens where no pixel can show it.
+
+### 28.4 The showcase pages, and the switch that gates them
+
+Three demonstration pages, plus the submenu that opens them
+(`examples/common/App/app_page_{gallery,fx,rigid,showcase}.c`), behind one application
+switch, `APP_FX_SHOWCASE`:
+
+| Page | What it puts on the panel |
+|---|---|
+| `gallery` | `cgl_layout` placing five slots, a 4-stop ramp, a soft edge, the in-band blur, a `cgl_shadow` card, the list, the slider, the toggle and three icons (one disabled) |
+| `fx` | three emitters (a flame with a rate, a sweeping fountain drawn as glows, and a **rate-0** burst that only `cgl_emitter_emit()` fills), a vertical sky ramp, and a gesture recogniser closing the loop: scripted finger -> TAP -> a burst **at the tap point** |
+| `rigid` | four **capsules** as a corral, six balls bouncing inside them, a **rigid link** pendulum, a soft-spring **drag group** whose kinematic pivot is swept by the page, and the world's own **time scale** cycled by the key |
+| `showcase` | the submenu -- a `cgl_list`, so the number of entries stops being a layout question -- which opens the other three with a **composed** transition (slide *and* fade) |
+
+Three things about them are worth writing down, because each is a fact about the framework
+rather than about the demo:
+
+1.  **There is no touch panel on either board** (one key, PC13 -- see `board_key.h`), and
+    that key's timeline is more specific than "short press / long press":
+    `KEY_DOWN -> (600 ms) KEY_LONG + CGL_EV_BACK -> (200 ms) KEY_REPEAT ...`. The port turns
+    the long press into "go back" and the navigator pops a *pushed* page on it, while the
+    first repeat is still 200 ms away -- so a pushed page **never receives a repeat**, and
+    "hold to scroll" does not exist on this hardware. 28.6 measures that and writes down what
+    the two demonstration pages do instead. The gesture recogniser is fed a **scripted
+    finger**; it cannot tell a script from a panel, and the page says so.
+2.  **The drag recipe needs no API.** The manual's 25.5 says a grab-and-drag is a spring
+    from the grabbed body to a *kinematic anchor whose position is the pointer*; the rigid
+    page does exactly that with the pointer coming from the page instead of a finger.
+3.  **A rigid link bleeds energy**, and the demo works around it rather than hiding it.
+    The constraint is a one-pass **positional projection**: each step the integrator
+    lengthens the radius by `v^2 / (2r)` along the tangent, and the pull-back does not
+    return that work. The swing decays to a third of its amplitude within about 800 steps
+    (the regression test asserts the *fresh* amplitude and the *length*, and states this),
+    so the page re-launches the pendulum every five seconds. An iterative solver would fix
+    it; a module whose whole budget is a few hundred microseconds per step does not buy
+    one for a demo.
+
+The switch lives in `app_fx_config.h` with the other two, and each board's project file
+decides:
+
+| | `APP_FX_SHOWCASE` | also needed |
+|---|---|---|
+| STM32G431 (128 KB flash / 32 KB RAM) | `0` | -- |
+| STM32H563 (2 MB flash / 640 KB RAM) | `1` | `CGL_PHYS2D_MAX_CAPSULES=8`, `CGL_PHYS2D_MAX_SPRINGS=8` |
+
+The two pool knobs are **layout** switches (they change `sizeof(cgl_phys2d_t)`), so they
+belong in the project file rather than in one page's source, and `app_fx_config.h` refuses
+to build with `#error`s if the switch and the knobs disagree -- "undefined reference to
+`cgl_phys2d_capsule_add`" names a function, not the knob somebody forgot.
+
+### 28.5 Cost, measured
+
+| | Reference configuration |
+|---|---|
+| The composed descriptor + reversal, **unconditional** | `.text` of `cgl_page.o` on Cortex-M4 (`-O2`) grows by about **1.6 KB**: the firmware went from `.text` 73536 to **75180**. `nav__try_reverse()` is inlined into `cgl_page_nav_frame()` (1584 -> 2804 bytes) and `nav__abort()` into `nav__finish()` (200 -> 516) |
+| The same feature's RAM | **~28 bytes**: the pending descriptor, its "is there one" flag and the counter inside `cgl_page_nav_t` (the `fade`/`reversed` fields fit its existing padding and cost nothing), plus 16 bytes for the four new page links. `.bss` 32688 -> **32720** |
+| What `--gc-sections` removes on the small board | the four pages themselves (`.text` / `.data` / `.bss` all **0x0** in the map), `cgl_emitter_view_draw_band()`, `cgl_phys2d_capsule_add()` and even the new **API** symbol `cgl_page_nav_request_spec()` -- but **not** the reversal machinery, which is reachable from `cgl_page_nav_event()` and therefore kept. That is why chapter 28 costs the small board bytes where chapters 21..27 cost it none: those were *modules*, this one changes the **navigator** |
+| The showcase pages, H563 with them on | Links: `.text` **137928**, `.data` **16**, `.bss` **57240** (`verify_firmware_build.ps1 -Board H563`, which now reads its lists and its defines out of the project file). The whole of 28.6 -- three pages' key models, the particle page's backdrop and the order the emitters build their ramps in -- moved that number from 137892 to 137928, i.e. **+36 bytes of `.text`**, of which 4 are the build script's source ordering rather than code. Still dominated by the rigid page's `cgl_phys2d_t` (13 KB with the reference pool) and the particle page's three 2 KB emitter pools |
+| The showcase pages, G431 with them off | the numbers above, and **byte for byte identical to before this round** (`-Board G431` reads 75180/16/32720 either way); the switch is what makes it possible on a 32 KB part |
+
+If the small board ever needs that 1.6 KB back, the escape hatch is the usual one: a
+`CGL_CFG_*` switch around `nav__try_reverse()` / `nav__abort()` / the spec API. It is not
+there today because flash on the G431 is not the scarce resource (75 KB of 128 KB used)
+and the reversal is a **behaviour** improvement rather than a feature a build opts into --
+but the measurement is recorded here so the decision is reversible with a number rather
+than an opinion.
+
+### 28.6 The frame budget: how the particle page's "choppy" was measured
+
+The demonstration pages came back from their first hands-on session with two reports --
+"the button in the Gallery does nothing" and "Particles is very choppy, and the enter and
+exit animations are choppy too" -- and neither of them is settleable by reading code. So
+this round came with a **measuring instrument**: `tests/perf_host_test.c` (the CMake target
+`perf_probe`, deliberately **not** registered with CTest, because it asserts nothing and
+only prints a table). It turns three things into numbers:
+
+- it pushes pages through the **real navigator** (transitions, fades and reversals
+  included), with a stub panel driver that only *counts* pixels and copies nothing. The
+  pixels pushed per frame are therefore the bus's cost, `px * 16 / f_spi`, **independent of
+  the host** -- because it is arithmetic;
+- it runs every painter through the **presenter's own loop** (a 320 x 4 canvas at each band,
+  clipped to that band), so a radial ramp can be put next to a linear one **over the same
+  rectangle**;
+- it hides one subtree at a time with `CGL_WF_VISIBLE` and re-measures, so "who spent this
+  frame's CPU" is an answer rather than a guess.
+
+**The first finding is not in any page's source; it is in the key's timeline.** What the
+port actually delivers is
+
+```
+KEY_DOWN --600 ms--> KEY_LONG + CGL_EV_BACK --200 ms--> KEY_REPEAT ...
+```
+
+**The repeat comes after the long press, not before it**, and the port turns the long press
+into that synthetic `CGL_EV_BACK`, which the navigator pops the stack on: a page that is
+**not at the bottom** is already gone at 600 ms, while the first `KEY_REPEAT` -- the event
+"hold to scroll" needs -- is still 200 ms away. A pushed page therefore **cannot use repeat
+at all**. Both the Gallery and the showcase described it as a feature (one in a comment, one
+in code) without it ever having run once on the board -- and that is the real reason the
+button did nothing: the tap was supposed to fall through to the **focused widget**, and
+neither page had ever set a focus, so the `KEY_UP` reached the widget tree and no widget took
+it.
+
+What the two pages do now:
+
+| Event | gallery | showcase |
+|---|---|---|
+| `KEY_UP` (< 600 ms) | walks the cursor one row (wrapping), and is **not consumed** -> the same release continues into the widget tree, where the focused button really is pressed and its `on_click` flips the toggle | opens the entry the cursor is on |
+| `on_resume` | -- | the cursor advances by one |
+| `KEY_LONG` / `BACK` | not consumed = leave | not consumed = leave |
+
+Why the showcase's cursor moves on `on_resume`: it cannot eat `BACK` (that would make the
+page impossible to leave) and it cannot use repeat (the timeline above), so it advances one
+entry every time a demo hands the screen back -- "open the highlighted one, and the next one
+is highlighted when you return". All three demos are therefore reachable with one key, and
+the rule a user will assume ("a tap opens the highlighted entry") stays true. Both pages'
+key models are now asserted by `tests/showcase_host_test.c`, including "two taps = the
+toggle on and then off" **through the framework's own key path**
+(`cgl_widget_dispatch_event`), not by calling the callback.
+
+**The second finding is the band renderer's cost model**, and it explains why the same
+drawing code is 38 times more expensive on this panel than it looks:
+
+> A widget is drawn once per **damaged band** it falls into. A painter covering the whole
+> viewport is therefore charged 38 times a frame -- and the particle page marks its three
+> emitter layers damaged on every step, i.e. the whole screen.
+
+Which turns "which ramp should the backdrop use" from an aesthetic question into an
+order-of-magnitude one:
+
+| Painter, one whole screen (43 bands) | Pixels painted | Host ms | vs a flat fill |
+|---|---|---|---|
+| flat fill (the floor) | 46176 | 0.005 | 1x |
+| vertical linear ramp | 46176 | 0.16 | 45x |
+| **radial ramp r=150 (the old backdrop)** | 41762 | **1.77** | **497x** |
+| soft disc (the scripted finger, r=7 f=6) | 249 | 0.009 | 3x |
+| radial + two haloes (the gallery's card) | 2525 | 0.09 | 25x |
+| full-screen blend (a transition's fade, 50 %) | 55040 | 0.21 | 60x |
+
+A radial ramp pays an integer square root, a division and a ramp walk **per pixel**; a
+linear one pays one sample per **row**. The particle page's backdrop was a radius-150 radial
+ramp (i.e. the whole viewport), redrawn in each of 38 bands:
+
+| The particle page (host ms/frame) | Before | After |
+|---|---|---|
+| steady state | 1.4 - 2.2 | **0.22 - 0.25** |
+| enter (the composed slide+fade, 16 frames) | ~2 | **~0.3** |
+| exit (the POP default, a **suction**, 19 frames) | mean 39 - 48, worst **157** | **~0.3** (worst frame 0.93) |
+
+That exit column carries the third finding, the most valuable one of the round: **the
+default POP transition is a suction, i.e. a warp (a reprojection)**, and under a warp a
+per-pixel painter's walk is no longer bounded by the destination band -- the same radial
+ramp goes from 1.77 ms to **144 ms per screen (8326x a flat fill)**, while the linear one is
+0.21 ms (12x). That cliff was **not** fixed: it belongs to the boundary semantics between
+`cgl_gradient` and `cgl_warp`, and it deserves its own change and its own test. But nothing
+shipped stands on it any more -- the radial painter now lives on the gallery's card
+(169 x 50, one eighth of a screen), which is the one place it can afford to be.
+
+The same instrument caught a **second** defect in that page, and it surfaced *because* of the
+cost table: in section C, the three emitter layers cost **~0.00 ms** -- true, and a symptom.
+Each of the three emitters built its colour ramp **before** installing its descriptor, and the
+ramp is stored *inside* the descriptor (`stop_count` + `stop[]`), which `cgl_emitter_set_desc()`
+replaces wholesale: `stop_count` came back as 0, every particle sampled to alpha 0, and a pool
+full of live particles painted **not one pixel**. The page's own test asserted "particles are
+alive", which stayed true (the count is right, the canvas is empty), so that assertion could not
+see it; it now checks two things further out -- that the engine really paints (> 0 pixels) and
+that hiding the three layers changes the picture (381 pixels, measured). Only then do the
+particles actually reach the panel.
+
+With that fixed, the particle page is **bus bound**, which is where a full-screen effect
+belongs: 49 173 pixels a frame is **12.69 ms** at 62 MBits/s, and what is left of the
+16.6 ms budget goes to the CPU (0.3 ms) and everything else. A whole screen is **14.2 ms**
+(20.7 ms on the G431's 42.5 MBits/s SPI -- that board can never refresh a full screen at
+60 fps, which is the other number this arithmetic hands you). The "BR=/8 -> 31 MBits/s"
+comment in `board_lcd.c` was a leftover from an earlier `.ioc`; it now says 62, because the
+frame budget is computed around it.
+
+To reproduce (the same commands work on both boards; `-Board` picks the project file):
+
+```
+cmake -B build/host -DCYTGL_BUILD_TESTS=ON
+cmake --build build/host --target perf_probe
+./build/host/perf_probe
+
+pwsh -File tools/verify_firmware_build.ps1                  # G431
+pwsh -File tools/verify_firmware_build.ps1 -Board H563      # H563
+```
+
+---
+
+---
+
+## 29. Images: Flash-Resident Assets, a Band-Bound Rasteriser, and Frame Sequences
+
+### 29.1 Do the arithmetic first: images are a *flash* budget, not a RAM one
+
+A 320x172 RGB565 screen is 110 KB, and the reference MCU has 32 KB of RAM. An
+image therefore cannot be "loaded": `cgl_img_t` is a **POD descriptor with no
+lifetime** pointing at a `static const` table, and the rasteriser decodes it one
+pixel at a time as it draws.
+
+```
+cgl_img_t ──► const uint8_t *data    (flash, static const)
+           └─► const cgl_color_t *pal (PAL8 only)
+```
+
+That produces a result consistent with the rest of this repository: **the image
+module has no `CGL_CFG_IMAGE` switch.** `libcytgl.a` pulls `cgl_image.o` in only
+when something references a `cgl_image_*` symbol, and `--gc-sections` drops the
+rest. Measured (section 29.9): with `APP_FX_IMAGE=0` the G431 demo's `text` grew
+by 44 bytes -- all of it the navigator's one byte (section 29.8), with every image
+section in the link map sitting at address `0x00000000`.
+
+What *does* need a budget is the asset, and its size is decided entirely by the
+format and the dimensions you bake:
+
+| Format | bytes/px | 80x80 | what the inner loop does |
+|---|---|---|---|
+| `CGL_IMG_RGB565` | 2 | 12 800 | store the pixel (skip it when it equals the key) |
+| `CGL_IMG_COV8` | 1 | 6 400 | `blend(dst, ink, cov)`, skip when cov == 0 |
+| `CGL_IMG_PAL8` | 1 | 6 400 + palette | store `palette[index]`, skip index `key` |
+| `CGL_IMG_MASK1` | 1/8 | 800 | store `ink` where the bit is set |
+
+The four are not four spellings of one thing; they are four genuinely different
+inner loops, which is why `fmt` is an enum and not a `bpp` field.
+
+### 29.2 `COV8`: the one to reach for first
+
+`COV8` turns a greyscale drawing into **8 bits of coverage plus one ink colour the
+widget supplies at run time**. One baked table then serves a white sprite, an amber
+sprite, or a dimmed sprite in a disabled row.
+
+It is `cgl_icon`'s idea, except that `cgl_icon` only has one bit and `COV8` keeps
+the antialiased edges a 1-bit mask has to throw away. A white line on black is
+exactly that shape.
+
+One semantic has to be written down: **coverage 255 means "fully opaque", and it
+is a *store*, not a blend.** A coverage byte runs 0..255 the way every image
+format's alpha does (PNG, GIF), so 255 has to mean opaque. Routing it through
+`cgl_color_blend_q8(dst, ink, 255)` computes `(dst*1 + ink*255) >> 8` -- i.e. it
+lets **1/256 of the destination show through a pixel the asset calls solid**. On a
+dark panel that reads as nothing; what it really costs is that "a solid sprite is
+not solid" cannot be stated, and the integer-scale claim ("the ink area is exactly
+`w*h*scale^2`") stops being checkable. The side effect is the useful one: solid
+art takes the plain store path and only antialiased edges blend.
+
+Note that the framework's own coverage runs 0..**256**, so this is the one place in
+the whole tree where the two conventions have to be reconciled explicitly.
+
+### 29.3 Baking: `tools/mkbmp.py`
+
+`mkbmp.py` is the **offline half** of that contract: every lossy decision is made
+once, on a PC, rather than on a microcontroller that cannot afford to be where they
+are made. It keeps the house rules of `mkfont.py` and `mklogo.py` --
+**standard library only** (the PNG decoder is `zlib` plus `struct`, about eighty
+lines), the output is a **header** rather than a translation unit (this
+repository's firmware build collects sources from *directory lists*, and a file
+that is not in the list never compiles), and the **generator line goes into the
+file** so the header says what it was made from.
+
+```bash
+# a tintable sprite, baked at the displayed size rather than the source size
+python tools/mkbmp.py --in logo.png --format cov8 --cov-from luma \
+                      --scale 2 --name logo --out App/logo.h
+
+# a 14 frame strip, plus a PPM preview you can look at
+python tools/mkbmp.py --in "frames/*.png" --strip --format cov8 \
+                      --cov-from luma --name astro --preview build/astro.ppm \
+                      --out App/astro.h
+
+# a 4x4 atlas with one colour keyed out
+python tools/mkbmp.py --in "icons/*.png" --atlas 4x4 --format pal8 \
+                      --key ff00ff --name icons --out App/icons.h
+```
+
+**Baking at the displayed size is the single biggest flash lever in the tool**: an
+80x80 source shown at 40x40 is four times smaller as `COV8` than at its native
+resolution. Scaling is **integer only**, because the rasteriser is integer only
+(`cgl_icon` is the same contract) -- a fractional scale would make this tool and
+the firmware disagree about what a pixel is.
+
+**Quantise before deciding transparency.** The tool reduces pixels to RGB565
+(using the framework's own masks) and only then decides about the colour key.
+Doing it the other way round is how an edge pixel ends up one level away from the
+key and grows a one-pixel halo.
+
+### 29.4 Integer scale: the vertical half is the easy one to miss
+
+`scale` is whole pixels per source pixel, capped by `CGL_CFG_IMAGE_MAX_SCALE`.
+There is no interpolation: resampling a bitmap would have to invent intermediate
+colours the asset does not contain, and the framework's answer to soft edges is the
+geometry-based `cgl_blur` family, not a resampler.
+
+The cost has the same shape as `cgl_icon` -- one `scale` x `scale` solid block per
+source pixel -- and "solid block" has one spelling that is only correct when the
+row walk is over **destination** rows:
+
+> Destination row `dy` looks up its own source row `dy / scale`, and every
+> destination row is visited.
+
+Walking **source** rows instead -- which is what a font or arc rasteriser does
+naturally, because for those one source row really does land on one destination
+row -- paints **one** destination row out of every `scale`, so the block is scaled
+horizontally and not at all vertically. At scale 2 that is half the ink; at
+scale 5, a fifth. And the picture still looks like the picture, just squashed --
+exactly the kind of defect that gets blamed on the asset.
+`tests/image_host_test.c` pins it with "the ink area is exactly `w*h*scale^2`", and
+section 1 pins the seam with the same picture at scale 1, 2 and 3.
+
+Binding the walk to `cgl_canvas_src_window()` is a precondition here rather than
+an optimisation: a 4-row band can only reach 4 rows, so an 80-row image unbound
+would be walked 43 times a frame -- 3440 row visits to put down 80 rows.
+
+### 29.5 Sub-rectangle views: one table, two uses
+
+`cgl_img_t::stride` (pixels per row) is separate from `w` for `cgl_img_sub()`'s
+sake: the **view** it produces shares the source's `data` pointer plus an offset
+and **copies no pixels**, so one 22 400 byte strip serves both an animation and a
+still, for 32 bytes of descriptor.
+
+The field exists because of a real bug, and its symptom is unusually hard to
+recognise: taking frames 2..13 of a 14-frame strip gives a view twelve pixels wide
+while the table's rows are still fourteen wide, and indexing a row by `w` shears
+the image by one cell **per row** -- on an 80 px sprite that is a diagonal smear
+that reads as "the asset is wrong".
+
+`MASK1` has one restriction of its own: **a view's left edge must fall on a byte
+boundary.** That bit order has no sub-byte offset, and a sprite starting half a
+byte late would need the whole table shifted into RAM, so it is **refused and
+counted**.
+
+### 29.6 The colour key: transparency at zero bytes per pixel
+
+A per-pixel alpha channel would double every `RGB565` / `PAL8` asset and add a
+multiply to the hot loop. The alternative -- naming **one** value that means "leave
+the destination alone", the colour-key trick every 1980s LCD controller had --
+costs **one flag and one word in the descriptor, and zero bytes per pixel**.
+
+For `PAL8` the key is a **palette index** rather than a colour. `COV8` and `MASK1`
+do not need one at all: their absence of ink *is* their transparency.
+
+### 29.7 Frame sequences: `cgl_sprite`
+
+An animated sprite is the first thing a UI wants that one asset cannot express, and
+the obvious fix -- N `cgl_image_t` widgets and a page swapping their assets each
+frame -- costs N descriptors **and** invalidates the whole frame every time the
+index changes.
+
+`cgl_sprite` holds **one pointer** and one `uint16_t`, and derives the cell
+rectangle in `draw`:
+
+```c
+cgl_sprite_init(&sp, "sp", frame, CGL_COLOR_AMBER, CGL_CFG_BG_COLOR);
+cgl_sprite_set_sheet(&sp, &img_anim_img, 40u, 40u);   /* the cell size is all you state */
+cgl_sprite_set_frame_ms(&sp, 70u);
+cgl_sprite_set_pingpong(&sp, true);
+cgl_sprite_set_playing(&sp, true);
+```
+
+The **frame count is derived** (`sheet->w / cell_w` x `sheet->h / cell_h`), so it
+cannot disagree with the asset. A cell size that does not divide the sheet is
+**refused and counted** rather than clamped: 90 px cells into a 1120 px strip would
+silently become 12 frames instead of 14, and the animation would look like a
+working page playing the wrong number of them -- and a count that is wrong *and*
+plausible is exactly what these counters exist to catch.
+
+It uses a plain millisecond accumulator rather than a `cgl_anim_t`: a frame clock
+has no easing curve to express, and the tween is 24 bytes of RAM this widget would
+spend to compute `elapsed >= frame_ms`. `frame_ms == 0` means "advance once per
+`update`", which makes the widget **testable without a clock**: a host test calls
+`update()` N times and lands on frame N.
+
+### 29.8 A framework change found on the way: who owns the BACK of a long press
+
+This has nothing to do with images, but it was *measured* while writing this
+chapter, so it is recorded here.
+
+The reference boards express a long press as **two** events: `CGL_EV_KEY_LONG`
+followed immediately by `CGL_EV_BACK` (see `port__poll_input()`). At `depth > 1`
+the navigator answers `CGL_EV_BACK` itself and returns **before any page is
+asked** -- so a page that opened on the `KEY_LONG` had its push silently discarded
+by the `BACK` belonging to the same gesture.
+
+Measured on the host (`tests/showcase_host_test.c` section B2, which pushes the submenu
+from another page the way the firmware does and feeds it the exact event sequence the
+port emits):
+
+```
+depth 2: long press -> pending=1, then the BACK behind it -> depth 1, top the page below
+```
+
+i.e. nothing opened, and the submenu was popped on the way.
+
+This was first fixed with one byte -- `cgl_page_nav_t::long_handled`, meaning "a page
+that consumed the `KEY_LONG` also owns the `BACK` behind it". **That byte no longer
+exists**, because it treated the symptom. `CGL_EV_KEY_DOUBLE` routes around the whole
+problem instead: a double tap is recognised in `board_key.c`, the layer that already
+owns all of this timing, and arrives as **one** event with
+
+* **no `CGL_EV_KEY_UP` in front of it** -- the second release *replaces* the UP rather
+  than following it, so a page that treats UP as an action ("move the cursor") cannot
+  have that action applied twice by one double tap; and
+* **no `CGL_EV_BACK` behind it** -- there is simply nothing for the navigator to
+  reinterpret as "leave".
+
+One event that means exactly what it says, at any depth, with no navigator state at
+all. The showcase submenu uses it, and a long press there now means "leave", like every
+other page.
+
+The cost is one byte *in the page*: the UP in the middle of a double tap is a genuine
+tap and genuinely moves the cursor, so the entry to open is the one from **before** it
+(`app_page_showcase_t::tap_prev`).
+
+`tests/board_key_host_test.c` pins the detector itself, including that a whole double
+tap is exactly `DOWN, UP, DOWN, DOUBLE`.
+
+### 29.9 The demonstration page and the two boards
+
+`examples/common/App/app_page_image.c` puts the same artwork in **all four
+formats** side by side: two 80x80 `RGB565` stills, a 14-frame `COV8` strip playing,
+and three 40x40 cards -- `COV8`, `MASK1`, `PAL8`. The key cycles the ink through
+four colours, and the status line reports the frame index, the tint name, and the
+assets' byte count **computed from the five descriptors' own `bytes` fields** (a
+hard-coded "47.9 KB" on screen starts lying the first time somebody re-bakes an
+asset at a different size, and nothing would say so).
+
+The page is gated by `APP_FX_IMAGE`, and the reason is **flash, not RAM**: the five
+assets come to **49 800 bytes**, which does not fit beside the G431 demo's 75 296
+bytes of text in 128 KB. The H563 demo (2 MB flash / 640 KB RAM) builds it. It is
+reached from the **showcase submenu** rather than the main menu, because the main
+menu's rows are laid out at a hand-computed pitch that its own source already says
+runs out at six rows (chapter 28).
+
+Firmware sizes (`tools/verify_firmware_build.ps1`, measured through the bash
+replica with the same flags and the same source set):
+
+| Board | `APP_FX_IMAGE` | text | data | bss | vs baseline |
+|---|---|---|---|---|---|
+| STM32G431 (128 KB flash / 32 KB RAM) | `0` | 75 296 | 16 | 32 720 | bss **unchanged**: the 1 B freed by dropping `long_handled` is exactly offset by the key state machine's new `click_armed` + `click_ms` |
+| STM32H563 (2 MB flash / 640 KB RAM) | `1` | 193 596 | 16 | 58 136 | bss **16 B smaller** (same trade, and the `doubles` counter is a `uint16_t`) |
+
+Both pages are testable: `tests/image_page_test.c` compiles the page on the host
+with `APP_FX_IMAGE=1` and puts it on a navigation stack **the way the firmware
+does**, so "the page can actually be opened" is itself an assertion.
+
+---
 ## Appendix A Public Header and Responsibility Index
 
 | Header | Responsibility | Main identifiers |
@@ -3357,21 +4909,31 @@ There is only one correct power-on sequence for the porting layer and the framew
 | `cytgl/cgl_types.h` | Colors, points, rectangles, input events, the single blend formula, forced-inline macro | `cgl_color_t`, `cgl_point_t`, `cgl_rect_t`, `cgl_event_t`, `cgl_color_blend_q8()`, `CGL_AINLINE` |
 | `cytgl/cgl_math.h` | Integer trigonometry, polar mapping, range scaling, integer square root | `cgl_angle_t`, `cgl_sin_q8()`, `cgl_math_polar()`, `cgl_math_polar_q6()`, `cgl_math_frac_q8()`, `cgl_math_isqrt()` |
 | `cytgl/cgl_canvas.h` | Band canvas, primitives, warp descriptor, coverage blending, layered scratch | `cgl_canvas_t`, `cgl_warp_t`, `cgl_canvas_*()` |
+| `cytgl/cgl_gradient.h` | Integer colour ramps (linear + radial, multi-stop); draws into a canvas, knows no widgets | `cgl_gradient_t`, `cgl_grad_stop_t`, `cgl_grad_dir_t`, `cgl_gradient_*()`, `cgl_canvas_fill_rect_gradient*()`, `cgl_canvas_disc_gradient*()` |
+| `cytgl/cgl_blur.h` | Soft edges (feathered rectangle and disc, analytically -- band-independent), the in-band box blur with its scrim (`frost`), and the `cgl_shadow` widget built on top | `cgl_canvas_fill_rect_soft()`, `cgl_canvas_shadow_rect()`, `cgl_canvas_disc_soft()`, `cgl_canvas_box_blur()`, `cgl_canvas_frost()`, `cgl_shadow_t`, `cgl_shadow_*()` |
 | `cytgl/cgl_font.h` | Dot-matrix fonts and text drawing | `cgl_font_t`, `cgl_font_8x16`, `cgl_font_12x24`, `cgl_font_draw_text*()` |
 | `cytgl/cgl_widget.h` | Widget tree, flags, pan/warp/group opacity, damage sink, hit testing, event dispatch | `cgl_widget_t`, `cgl_widget_vt_t`, `cgl_widget_*()` |
+| `cytgl/cgl_layout.h` | One-shot frame layout: packing and grids, writes frames, changes nothing else | `cgl_layout_dir_t`, `cgl_layout_align_t`, `cgl_layout_stack*()`, `cgl_layout_grid()`, `cgl_layout_cell()` |
 | `cytgl/cgl_panel.h` | Built-in widget: background/border container | `cgl_panel_t`, `cgl_panel_init()` |
-| `cytgl/cgl_label.h` | Built-in widget: text label (fixed-length buffer, self-contained number formatting) | `cgl_label_t`, `cgl_label_set_text/int/fixed1()` |
+| `cytgl/cgl_label.h` | Built-in widget: text label (fixed-length buffer, self-contained number formatting) | `cgl_label_t`, `cgl_align_t`, `cgl_label_set_text/int/fixed1()` |
 | `cytgl/cgl_bar.h` | Built-in widget: progress/level bar (arbitrary signed range, two orientations, border, segments, tween) | `cgl_bar_t`, `cgl_bar_*()` |
+| `cytgl/cgl_button.h` | Built-in widget: push button (press/release/disabled, rounded corners, optional ramp, touch + focused keys, click callback) | `cgl_button_t`, `cgl_button_cb_t`, `cgl_button_*()` |
+| `cytgl/cgl_slider.h` | Built-in widget: draggable slider (arbitrary signed range, both orientations, four colours, capsule groove/handle, drag + nudge) | `cgl_slider_t`, `cgl_slider_cb_t`, `cgl_slider_*()` |
+| `cytgl/cgl_toggle.h` | Built-in widget: animated on/off switch (one tween drives the knob and the track colour) | `cgl_toggle_t`, `cgl_toggle_cb_t`, `cgl_toggle_*()` |
+| `cytgl/cgl_icon.h` | Built-in widget: tintable 1-bit mask, plus the mask rasteriser other layouts reuse | `cgl_icon_mask_t`, `cgl_icon_t`, `cgl_icon_draw_mask()`, `cgl_icon_*()` |
+| `cytgl/cgl_list.h` | Built-in widget: scrolling list over a caller-owned item array, with a cursor and touch arbitration | `cgl_list_item_t`, `cgl_list_t`, `CGL_LIST_NONE`, `cgl_list_*()` |
+| `cytgl/cgl_image.h` | Flash-resident image asset descriptor (four pixel formats), the band-bound rasteriser, the `cgl_image` and `cgl_sprite` widgets | `cgl_img_t`, `cgl_img_fmt_t`, `cgl_image_draw()`, `cgl_img_sub()`, `cgl_image_t`, `cgl_sprite_t`, `cgl_image_rejected()`, `cgl_sprite_rejected()` |
+| `cytgl/cgl_touch.h` | Single-finger gesture recogniser: tap / long press / drag / swipe, plus the two navigation helpers | `cgl_touch_t`, `cgl_gesture_t`, `cgl_gesture_ev_t`, `cgl_touch_*()`, `cgl_touch_nav_back/push()` |
 | `cytgl/cgl_arc.h` | Radial toolbox: coverage, tapered needle, shaded surface, ring gauge, opacity wrapper | `cgl_arc_cov_q6()`, `cgl_arc_stroke_*()`, `cgl_arc_needle*()`, `cgl_arc_surface_*()`, `cgl_arc_gauge_*()`, `cgl_arc_draw_*()` |
 | `cytgl/cgl_watch.h` | Built-in widget: analog watch (time base and calendar, tick ring, three hands, hub, comet tail, glass cover) | `cgl_watch_t`, `cgl_watch_config_t`, `cgl_watch_*()` |
 | `cytgl/cgl_display.h` | Display driver vtable, band presentation, damage accumulation | `cgl_display_drv_t`, `cgl_display_t`, `cgl_display_present()` |
 | `cytgl/cgl_time.h` | The single clock: frame time, fixed-step scheduling, frame rate | `cgl_clock_t`, `cgl_clock_begin/next_step()` |
 | `cytgl/cgl_anim.h` | Integer tweens and Q8 easing curves | `cgl_anim_t`, `cgl_ease_t`, `cgl_anim_*()` |
-| `cytgl/cgl_page.h` | Page object, lifecycle, navigation stack, transitions, page table | `cgl_page_t`, `cgl_page_vt_t`, `cgl_page_nav_*()`, `cgl_page_register()` |
+| `cytgl/cgl_page.h` | Page object, lifecycle, navigation stack, transitions (incl. the **composed descriptor** and the fade channel), mid-flight reversal, page table | `cgl_page_t`, `cgl_page_vt_t`, `cgl_page_trans_spec_t`, `cgl_fade_t`, `cgl_page_nav_*()`, `cgl_page_register()` |
 | `cytgl/cgl_screen.h` | Display + clock + navigator + input queue = one frame | `cgl_screen_t`, `cgl_screen_frame()` |
 | `cytgl/cgl_port.h` | Porting contract: port descriptor, framework-side instance, frame entry point | `cgl_port_t`, `cgl_port_ctx_t`, `cgl_port_bind/frame()` |
 | `ext/cgl_ext_basis.h` | Shared by the extension modules: Q12.4 convention, forced-inline macro | `CGL_EXT_Q4_SHIFT`, `CGL_EXT_Q4_ONE`, `CGL_EXT_INLINE` |
-| `ext/cgl_phys2d.h` | Fixed-point disc rigid-body world (broad phase + solver + 2.5D vertical axis) | `cgl_phys2d_t`, `cgl_phys2d_body_t`, `cgl_phys2d_*()` |
+| `ext/cgl_phys2d.h` | Fixed-point disc rigid-body world (broad phase + solver + 2.5D vertical axis + static capsule barriers), plus the world's own time scale and its optional distance constraints (soft springs and rigid links) | `cgl_phys2d_t`, `cgl_phys2d_body_t`, `cgl_phys2d_spring_t`, `cgl_phys2d_*()` |
 | `ext/cgl_iso2d.h` | Isometric camera and counting-sort depth sorter (knows nothing about rigid bodies) | `cgl_iso2d_cam_t`, `cgl_iso2d_sorter_t`, `cgl_iso2d_view_t`, `cgl_iso2d_*()` |
 | `ext/cgl_iso2d_phys2d.h` | The only bridge between the two layers (fully inline) | `cgl_iso2d_phys2d_read/src()`, `cgl_iso2d_sort_bodies()` |
 | `ext/cgl_particles.h` | Q8.8 particle cloud, orbiting camera, perspective division table | `cgl_particles_t`, `cgl_particles_cam_t`, `cgl_particles_*()` |
@@ -3381,13 +4943,23 @@ There is only one correct power-on sequence for the porting layer and the framew
 | `ext/cgl_debris_view.h` | Renderer for the floor, the grid, and depth-sorted rigid bodies | `cgl_debris_view_draw()`, `cgl_debris_palette_t` |
 | `ext/cgl_bounce.h` | Gravity ball: gravity, four walls, restitution, self-healing by identity | `cgl_bounce_t`, `cgl_bounce_*()` |
 | `ext/cgl_bounce_view.h` | Gravity ball renderer and standalone ball widget | `cgl_bounce_view_draw()`, `cgl_bounce_widget_t` |
-| `ext/*_config.h` | Compile-time switches for each layer/effect (split by layer) | `CGL_PHYS2D_*`, `CGL_ISO2D_*`, `CGL_PARTICLES_*`, `CGL_DEBRIS_*`, `CGL_BOUNCE_*`, `CGL_CFG_PARTICLES/DEBRIS/BOUNCE` |
+| `ext/cgl_emitter.h` | Programmable screen-space particle emitter: spawn descriptor, rate, lifetime, colour ramp over life, one collider (framework-free, Q12.4) | `cgl_emitter_t`, `cgl_emitter_desc_t`, `cgl_emitter_particle_t`, `cgl_emitter_*()` |
+| `ext/cgl_emitter_view.h` | Band painter for the emitter (three draw modes, per-particle alpha) | `cgl_emitter_view_draw_band()` |
+| `ext/*_config.h` | Compile-time switches for each layer/effect (split by layer) | `CGL_PHYS2D_*`, `CGL_ISO2D_*`, `CGL_PARTICLES_*`, `CGL_EMITTER_*`, `CGL_DEBRIS_*`, `CGL_BOUNCE_*`, `CGL_CFG_PARTICLES/EMITTER/DEBRIS/BOUNCE` |
 
 ## Appendix B Compile-Time Configuration Macro Index
 
 **Panel and memory**
 
-`CGL_CFG_SCREEN_W`, `CGL_CFG_SCREEN_H`, `CGL_CFG_BAND_H`, `CGL_CFG_ALPHA`, `CGL_CFG_ALPHA_LEVELS`, `CGL_CFG_ALPHA_LEVEL_STRIDE`, `CGL_CFG_ALPHA_BUDGET`, `CGL_CFG_ALPHA_BYTES` (derived), `CGL_CFG_LABEL_MAX_TEXT`, `CGL_CFG_WIDGET_MAX_CHILDREN`, `CGL_CFG_PAGE_STACK_MAX`, `CGL_CFG_INPUT_QUEUE`.
+`CGL_CFG_SCREEN_W`, `CGL_CFG_SCREEN_H`, `CGL_CFG_BAND_H`, `CGL_CFG_ALPHA`, `CGL_CFG_ALPHA_LEVELS`, `CGL_CFG_ALPHA_LEVEL_STRIDE`, `CGL_CFG_ALPHA_BUDGET`, `CGL_CFG_ALPHA_BYTES` (derived), `CGL_CFG_LABEL_MAX_TEXT`, `CGL_CFG_GRADIENT_STOPS`, `CGL_CFG_BUTTON_MAX_TEXT`, `CGL_CFG_BLUR_MAX_RADIUS`, `CGL_CFG_BLUR_PASSES`, `CGL_CFG_WIDGET_MAX_CHILDREN`, `CGL_CFG_PAGE_STACK_MAX`, `CGL_CFG_INPUT_QUEUE`.
+
+
+**Images**
+
+`CGL_CFG_IMAGE_MAX_SCALE` (the integer upscale cap of `cgl_image_t` / `cgl_sprite_t`; 8, for the same reason and the same value as `CGL_CFG_ICON_MAX_SCALE`). There is deliberately **no `CGL_CFG_IMAGE`**: the image module carries no tables of its own -- every byte of it is the application's asset -- so `libcytgl.a` pulls `cgl_image.o` in only when something references a `cgl_image_*` symbol and `--gc-sections` drops the rest (measured in section 29.1).
+**Input and gestures**
+
+`CGL_CFG_TOUCH_SLOP_PX`, `CGL_CFG_TOUCH_SWIPE_MIN_PX`, `CGL_CFG_TOUCH_SWIPE_MIN_SPEED_PX_S`, `CGL_CFG_TOUCH_LONG_MS`, `CGL_CFG_TOGGLE_MS`.
 
 **Radial module**
 
@@ -3407,10 +4979,11 @@ There is only one correct power-on sequence for the porting layer and the framew
 
 **Extension module**
 
-Physics: `CGL_PHYS2D_SCREEN_W/H`, `CGL_PHYS2D_WORLD_W_PX/H_PX`, `CGL_PHYS2D_WORLD_X0_PX/Y0_PX`, `CGL_PHYS2D_CELL_SHIFT`, `CGL_PHYS2D_MAX_BODIES`, `CGL_PHYS2D_MAX_VELOCITY_PX`, `CGL_PHYS2D_GRAVITY_Z_PX`, `CGL_PHYS2D_LAUNCH_MIN_Q4`, `CGL_PHYS2D_LAUNCH_GAIN_Q8`, `CGL_PHYS2D_LAND_REST_Q8`, `CGL_PHYS2D_LAND_MIN_Q4`, `CGL_PHYS2D_USER_STORAGE`.
+Physics: `CGL_PHYS2D_SCREEN_W/H`, `CGL_PHYS2D_WORLD_W_PX/H_PX`, `CGL_PHYS2D_WORLD_X0_PX/Y0_PX`, `CGL_PHYS2D_CELL_SHIFT`, `CGL_PHYS2D_MAX_BODIES`, `CGL_PHYS2D_MAX_VELOCITY_PX`, `CGL_PHYS2D_GRAVITY_Z_PX`, `CGL_PHYS2D_LAUNCH_MIN_Q4`, `CGL_PHYS2D_LAUNCH_GAIN_Q8`, `CGL_PHYS2D_LAND_REST_Q8`, `CGL_PHYS2D_LAND_MIN_Q4`, `CGL_PHYS2D_USER_STORAGE`, `CGL_PHYS2D_MAX_SPRINGS` (0 = no constraint pool at all), `CGL_PHYS2D_MAX_CAPSULES` (0 = no barrier pool at all). Structural constants: `CGL_PHYS2D_TIME_ONE` (256, real time as a Q8 scale), `CGL_PHYS2D_SPRING_RIGID`, `CGL_PHYS2D_CAPSULE_LIMIT_Q4` / `CGL_PHYS2D_CAPSULE_MAX_R_Q4` (the bounds a capsule must satisfy).
 Projection: `CGL_ISO2D_DEPTH_BUCKETS`, `CGL_ISO2D_MAX_POINTS`, `CGL_ISO2D_COS30_Q8`, `CGL_ISO2D_SIN30_Q8`, `CGL_ISO2D_SQRT3_Q8`, `CGL_ISO2D_LIFT_Q8`.
 Particles: `CGL_CFG_PARTICLES`, `CGL_PARTICLES_SCREEN_W/H`, `CGL_PARTICLES_MAX`, `CGL_PARTICLES_BUCKETS`, plus the engine constants `CGL_PARTICLES_GRID_W/H`, `CGL_PARTICLES_CELL_PITCH_Q8`, `CGL_PARTICLES_WORLD_HALF_SPAN_Q8`, `CGL_PARTICLES_NEAR_Q8/FAR_Q8`, `CGL_PARTICLES_TRIGGER_TICKS`, `CGL_PARTICLES_CAM_PITCH_A/DIST_PX/FOCAL_PX/DOLLY_Q8`, `CGL_PARTICLES_DOT_SPAN_Q8/DOT_BASE_Q8`, `CGL_PARTICLES_STORAGE_BYTES(n)`.
 Debris: `CGL_CFG_DEBRIS`, `CGL_DEBRIS_SCREEN_W/H`, `CGL_DEBRIS_STEP_Q4`, `CGL_DEBRIS_DOT_R_Q4`, `CGL_DEBRIS_DOT_PX`, `CGL_DEBRIS_BALL_R_Q4`, `CGL_DEBRIS_BALL_SPEED_Q4`, `CGL_DEBRIS_BALL_PX`, `CGL_DEBRIS_BALL_START_X_Q4`, `CGL_DEBRIS_BALL_START_Y_OFFSET_Q4`, `CGL_DEBRIS_SETTLE_MS`, `CGL_DEBRIS_EXIT_MARGIN_PX`, `CGL_DEBRIS_SCENE_STYLE`, `CGL_DEBRIS_SCENE_MARGIN_PX`, `CGL_DEBRIS_FLOOR_STEP_PX`, `CGL_DEBRIS_SHADOW_MIN_Z_Q4`.
+Emitter: `CGL_CFG_EMITTER`, `CGL_EMITTER_SCREEN_W/H`, `CGL_EMITTER_MAX`, `CGL_EMITTER_RAMP_STOPS`, plus the engine constants `CGL_EMITTER_SHIFT/ONE`, `CGL_EMITTER_PX(v)`, `CGL_EMITTER_RGB565(r,g,b)`, `CGL_EMITTER_TURN/UP/DOWN`, `CGL_EMITTER_SHAPE_*`, `CGL_EMITTER_DRAW_*`, `CGL_EMITTER_COLLIDER_*`, `CGL_EMITTER_HIT_*`, `CGL_EMITTER_PF_*`, `CGL_EMITTER_STORAGE_BYTES(n)`.
 Gravity ball: `CGL_CFG_BOUNCE`, `CGL_BOUNCE_RADIUS_PX`, `CGL_BOUNCE_GRAVITY_Q4`, `CGL_BOUNCE_RESTITUTION_Q8`, `CGL_BOUNCE_SPAWN_INSET_PX`, `CGL_BOUNCE_SPAWN_VX_Q4`, `CGL_BOUNCE_SPAWN_VY_Q4`, `CGL_BOUNCE_DRAW_R_PX`.
 
 **Fixed-point formats**
@@ -3431,6 +5004,19 @@ Gravity ball: `CGL_CFG_BOUNCE`, `CGL_BOUNCE_RADIUS_PX`, `CGL_BOUNCE_GRAVITY_Q4`,
 | `cgl_widget_alpha_dropped()` | Cumulative count of "alpha was set but had no effect" (unit: per band × per traversal); normally 0 |
 | `cgl_widget_children_dropped()` | Number of `add_child()` calls rejected because the parent's child count exceeded the limit; normally 0 |
 | `cgl_bar_range_rejected()` | Number of rejected bar range settings; normally 0 |
+| `cgl_slider_range_rejected()` | Number of rejected slider range settings (all sliders share the counter); normally 0 |
+| `cgl_touch_gestures()` | Total gestures delivered by the recogniser (all kinds, all instances) |
+| `cgl_button_clicks()` | Total clicks fired by any button (cumulative: "did my button fire" becomes a number a host test can read) |
+| `cgl_gradient_stops_dropped()` | Number of `cgl_gradient_add_stop()` calls rejected (table full, or a position that moved backwards); normally 0 |
+| `cgl_layout_overflow()` | Number of items a layout call placed outside the box it was given; normally 0 |
+| `cgl_layout_rejected()` | Number of layout **calls** refused (degenerate grid, or more items than cells); normally 0 |
+| `cgl_blur_band_clipped()` | Number of `cgl_canvas_box_blur()` calls whose vertical window was limited by a **band boundary** instead of an edge of the rectangle. Non-zero is expected over a region taller than one band -- see 23.3 -- and 0 means the blur was exact |
+| `cgl_blur_rejected()` | Number of blur calls refused (radius above the maximum, a pixel blur under a warp, or a soft disc of radius 0); normally 0 |
+| `cgl_emitter_rejected()` | Number of refused emitter descriptor sets and ramp stops (out-of-range lifetime, speed or alpha, an unknown shape or draw mode, a non-ascending ramp); normally 0 |
+| `cgl_emitter_dropped(e)` | Cumulative spawns a full pool refused. Non-zero means the pool is too small for the rate, and the effect is thinning out with nothing else saying so |
+| `cgl_emitter_died(e)` | Cumulative particles reaped: aged out, culled by the bounds, or killed by a collision callback |
+| `cgl_emitter_collisions(e)` | Cumulative **entries** into the collider region -- one per particle per entry, not one per step. Compare it against `cgl_emitter_spawned()` to answer "did the sparks reach the floor" |
+| `cgl_emitter_spawned(e)` / `steps(e)` / `active(e)` / `max_active(e)` | Cumulative births / cumulative logical steps / live particles now / high-water mark of the pool |
 | `cgl_arc_range_rejected()` | Number of rejected gauge range settings; normally 0 |
 | `cgl_display_t::frame_id` | Number of frames pushed to the panel (**not** the frame rate) |
 | `cgl_display_t::bands` | Cumulative number of bands pushed (one full screen is `CGL_CFG_SCREEN_H / CGL_CFG_BAND_H` rounded up) |
@@ -3438,7 +5024,17 @@ Gravity ball: `CGL_CFG_BOUNCE`, `CGL_BOUNCE_RADIUS_PX`, `CGL_BOUNCE_GRAVITY_Q4`,
 | `cgl_particles_active(s)` / `max_active(s)` / `tick(s)` | Current number of live particles / peak of this round / logical steps run this round |
 | `cgl_debris_dot_count(d)` / `active_dots(d)` / `ball_index(d)` | Dots placed by the last build / dots still inside the simulation domain / index of the heavy ball in the pool |
 | `cgl_bounce_bounces(b)` / `area_rejected(b)` / `max_speed_q4(b)` | Cumulative wall hits / number of rejected areas / historical maximum speed |
+| `cgl_page_nav_reversals(n)` | Number of transitions that were **reversed in flight** and therefore never completed. `cgl_page_nav_transitions()` deliberately does not count those, so "my transition count is lower than my key presses" has an answer; normally 0 (chapter 28.2) |
 | `cgl_watch_frames(w)` | Number of frame calls received by the watch |
+| `cgl_phys2d_spring_rejected()` | Number of refused `cgl_phys2d_spring_add()` / `_set()` calls -- a full pool, no pool in this build, a self-spring, a negative rest length, or an index past `count`; normally 0 (**8 bytes of `.bss`, in every build**, see 25.6) |
+| `cgl_phys2d_time_clamped()` | Number of `cgl_phys2d_set_time_scale()` calls whose argument was above real time and was clamped to it; normally 0 |
+| `cgl_phys2d_capsule_rejected()` | Number of refused `cgl_phys2d_capsule_add()` / `_set()` calls -- a full pool, no pool in this build, a negative radius, a radius past `CGL_PHYS2D_CAPSULE_MAX_R_Q4`, or an endpoint past `CGL_PHYS2D_CAPSULE_LIMIT_Q4`; normally 0 |
+| `cgl_icon_rejected()` | Number of `cgl_icon_set_scale()` calls refused for being 0 or above `CGL_CFG_ICON_MAX_SCALE`; normally 0 |
+| `cgl_image_rejected()` | Refused image calls (out-of-range `set_scale()`, an empty or unreachable `cgl_img_sub()` rectangle). Normally 0 |
+| `cgl_sprite_rejected()` | Refused sprite calls (a cell size that does not divide the sheet, a zero cell, no sheet, an out-of-range scale). Normally 0 |
+| `cgl_list_rejected()` | Number of refused list requests -- `cgl_list_select()` past the last row, or `cgl_list_set_items()` with a NULL array and rows to show. The automatic clamps (the scroll range, the cursor after the items shrink) are **not** counted; normally 0 |
+| `cgl_phys2d_t::step` | Simulation **sub-steps actually run** (not calls). It is also the depth sort's stamp, so a frozen world does not re-sort |
+| `cgl_phys2d_t::time_accum` / `cgl_phys2d_time_accum(w)` | The sub-step remainder, always < 256. Read it to see how far into the next sub-step a slowed world is |
 | `cgl_watch_reveal_value(w)` / `pulse_value(w)` | Entry progress Q8 / minute-flash intensity Q8 |
 | `cgl_arc_gauge_tip(g)` / `sweep(g)` | Current sweep end point / current sweep length (in angle units) |
 
@@ -3447,7 +5043,11 @@ Gravity ball: `CGL_CFG_BOUNCE`, `CGL_BOUNCE_RADIUS_PX`, `CGL_BOUNCE_GRAVITY_Q4`,
 ## Appendix D Quick Reference: Where to Change What
 
 A single table answering "I want to change X — where do I go?". Paths are repository paths; `examples/common/App/` is the example application (it demonstrates application-level practice and is not part of the framework).
-
+| Show an image | `cgl_img_t` + `cgl_image_draw()` from `include/cytgl/cgl_image.h` (or the `cgl_image_t` widget); bake the asset with `tools/mkbmp.py` (chapter 29) |
+| Change an image's storage format / size | Change `--format` / `--scale` in `tools/mkbmp.py` and **re-bake** -- the firmware does not resample (section 29.4) |
+| Make an animated sprite | `cgl_sprite_set_sheet()` + `cgl_sprite_set_playing()`; the frame count is *derived* from the sheet and the cell size, and a cell size that does not divide it is refused and counted (section 29.7) |
+| Make "double tap opens the selected item" work on any page | Handle `CGL_EV_KEY_DOUBLE`; it is one event with nothing behind it, so the navigator never intervenes (section 29.8) |
+| **Do not build** the image demo page 
 | I want to change | Go to |
 |---|---|
 | Default foreground / background / accent colours | `include/cytgl/cytgl_config.h` (`CGL_CFG_BG_COLOR` and the others), plus the colour macros inside each page's `*_create()` |
@@ -3458,6 +5058,7 @@ A single table answering "I want to change X — where do I go?". Paths are repo
 | Adding a widget | Section 16.1 |
 | Adding a page | Section 13.7: one `*_attach()` function, one object member, one row in the page table |
 | Physics parameters / dot-matrix geometry | `include/ext/cgl_phys2d_config.h` (overridable `#ifndef`s) and the geometry knobs at the top of `include/ext/cgl_debris_config.h` |
+| Slowing a world down, freezing it, or tying two bodies together | `cgl_phys2d_set_time_scale()` + `cgl_phys2d_advance()`, and `cgl_phys2d_spring_add()` with `CGL_PHYS2D_MAX_SPRINGS` raised above 0 (chapter 25). The constraint pool is a **layout** knob, so it must go in the build system, not in one translation unit |
 | Camera and pseudo-3D | `include/ext/cgl_iso2d_config.h` (`CGL_ISO2D_*`) and `CGL_DEBRIS_SCENE_STYLE` |
 | Particle effect: pool size, sort buckets, colour | `include/ext/cgl_particles_config.h` (`CGL_PARTICLES_MAX`, `CGL_PARTICLES_BUCKETS`) and the camera/simulation knobs in the engine header; the colour is an argument of `cgl_particles_view_draw_band()` |
 | Shatter effect: grid, wrecking ball, settle time, camera fit, palette | `include/ext/cgl_debris_config.h` (`CGL_DEBRIS_*`); the palette is an argument of `cgl_debris_view_draw()` |
@@ -3478,7 +5079,7 @@ A single table answering "I want to change X — where do I go?". Paths are repo
 ### E.1 Four self-test questions
 
 1. Did the host rendering tests pass? Have you opened a new snapshot such as `frame00.ppm` and looked at the new layout?
-2. Did the physics-related tests pass (`logo_test` / `bounce_test` / `cgl_bounce_test` / `cgl_iso2d_test`)?
+2. Did the physics-related tests pass (`logo_test` / `bounce_test` / `cgl_bounce_test` / `cgl_iso2d_test` / `phys2d_time_test` / `phys2d_spring_test` / `phys2d_capsule_test` / `showcase_test`)?
 3. Does the new widget **fill its own frame** in `draw`? (Otherwise the previous frame's contents linger.)
 4. Does the setter invalidate **only when the value really changed**? (Otherwise it paints one extra band every frame.)
 
@@ -3498,8 +5099,12 @@ When any item on the left changes, the positions on the right must be revisited.
 | `CGL_CFG_SCREEN_W/H` | The panel driver's mode table (visible-area offset and MADCTL); the geometry validation in `cgl_screen_init()`; the bitmap tool's grid limit |
 | `CGL_CFG_CLOCK_STEP_MS` | The physics speed (`CGL_DEBRIS_SETTLE_MS` is unaffected because it accumulates in milliseconds) |
 | `CGL_DEBRIS_STEP_Q4` / dot pitch / dot size | The geometry comment at the top of `include/ext/cgl_debris_config.h`; the grid limit derived by the bitmap tool; the three must be tuned together |
+| Anything that changes a page's **per-frame drawing** (one more full-screen painter, one more emitter layer, a linear ramp turned radial) | Re-run `perf_probe` (`cmake --build build/host --target perf_probe`): pixels per frame x 16 / 62 MBits/s is the bus's milliseconds -- hold it against a 16.6 ms budget, with the two tables in 28.6 as the baseline. And remember that a **band** renderer charges a widget once per damaged band it falls into, so "drawing a smaller area" usually is not the same as "costing less" |
 | `CGL_BOUNCE_GRAVITY_Q4` / `CGL_BOUNCE_RESTITUTION_Q8` / `CGL_BOUNCE_RADIUS_PX` | The example application's tuning table; the bounce count and energy printed by `cgl_bounce_test` (the defaults were chosen for those) |
 | `CGL_PHYS2D_MAX_BODIES` | The bitmap tool's lit-dot budget; RAM usage (16 B plus 2 B per rigid body); **`CGL_ISO2D_MAX_POINTS`**, which must be at least the pool capacity or the `_Static_assert` in the bridge fails the build (leaving it larger only wastes 2 B per unused slot) |
+| `CGL_PHYS2D_MAX_SPRINGS` | **RAM**, 10 B per constraint plus 2 B (`cgl_phys2d_t` grows, and with the reference application that arm is what the linker has to find): the shipped 32 KB G431 build has 80 B free and 8 constraints want 84, so raising this knob means freeing RAM somewhere else first. It is also a **build-wide layout** knob -- one value per binary, like `CGL_PHYS2D_USER_STORAGE` |
+| `CGL_PHYS2D_MAX_CAPSULES` | **RAM**, the same arithmetic: 10 B per barrier plus 2 B, 80 B free on the shipped G431 build, and **6 fit, 7 do not** (measured: 6 gives `.text` 74196 / `.bss` 32752). A **build-wide layout** knob, same rule. Unlike the constraint pool it costs the default build literally nothing -- not even the counter survives `--gc-sections` when the API is never called (26.5) |
+| `CGL_PHYS2D_TIME_ONE` / `CGL_PHYS2D_MAX_VELOCITY` | The first is the scale that means real time (raising it re-defines every stored scale); the second is the ceiling a soft spring's usable stiffness range is measured against (section 25.3), so retuning it changes what "a spring that will not explode" means |
 | `CGL_CFG_LABEL_MAX_TEXT` | RAM usage (in the example, about 25 labels each own a buffer) |
 | Band height `BAR_H` / font size | The example application's dot-matrix card layout; the bitmap tool's viewport derivation |
 | The logo artwork | The generated `logo_bitmap.h` header comment (auto-generated); the lit-dot total (480 in the example) |

@@ -203,6 +203,34 @@ static void nav__detach_destroy(cgl_page_nav_t *n, cgl_page_t *p)
 /* -------------------------------------------------------------------------- */
 
 /**
+ * Apply the **fade channel** at the current eased progress (see `cgl_fade_t` in
+ * cgl_page.h). It is orthogonal to the motion, so it is a function of the progress
+ * alone and is called from both branches of `nav__layout()` -- which is the whole
+ * point of it being a channel: a composed transition (slide + fade, genie + fade)
+ * needs no branch of its own.
+ *
+ * The ramp is a triangle: 0 at both ends and 256 (fully opaque background) exactly at
+ * the midpoint. That is what makes the page swap *invisible* -- at p == 128 the screen
+ * is the background colour, so whether the old or the new page is the one being drawn
+ * cannot be seen. It is also why no real cross-fade is needed: blending two pages
+ * against each other would need a second full-screen buffer, and the band renderer
+ * does not have one.
+ */
+static void nav__apply_fade(cgl_page_nav_t *n)
+{
+    cgl_page_trans_t *t = &n->trans;
+    int32_t p = cgl_anim_value(&t->anim); /* 0..256, already eased */
+
+    if (t->fade == (uint8_t)CGL_FADE_NONE)
+    {
+        return;
+    }
+    t->fade_q8 = (p < 128) ? (uint16_t)(2 * p) : (uint16_t)(2 * (256 - p));
+    nav__show(t->from, p < 128);
+    nav__show(t->to, p >= 128);
+}
+
+/**
  * Compute the displacements of both pages for the current eased progress and
  * write them into the widgets' offset.
  *
@@ -258,6 +286,7 @@ static void nav__layout(cgl_page_nav_t *n)
         {
             cgl_widget_set_offset(t->to->root, 0, 0);
         }
+        nav__apply_fade(n); /* a composed genie + fade runs both channels */
         return;
     }
 
@@ -286,15 +315,11 @@ static void nav__layout(cgl_page_nav_t *n)
         tdy = (int16_t)cgl_anim_lerp(-(int32_t)h, 0, (uint16_t)p);
         break;
     case CGL_TRANS_FADE:
-        /* The first half shows the old page and the second half the new one, and
-           at the midpoint the whole screen is exactly the background colour
-           (alpha=256), so the page switch is **invisible** -- that is why no
-           real cross-fade is needed: a cross-fade would require blending two
-           pages with varying weights, and the band renderer has no second
-           full-screen buffer. */
-        t->fade_q8 = (p < 128) ? (uint16_t)(2 * p) : (uint16_t)(2 * (256 - p));
-        nav__show(t->from, p < 128);
-        nav__show(t->to, p >= 128);
+        /* No motion of its own: this class means "the fade channel, on, and nothing
+           else". The blending and the show/hide pair used to live here; they moved
+           into nav__apply_fade() so that the channel can also compose with a motion
+           (slide + fade, genie + fade). nav__start() is what maps this class onto the
+           channel -- see the CGL_TRANS_FADE handling there. */
         break;
     default:
         break;
@@ -308,11 +333,201 @@ static void nav__layout(cgl_page_nav_t *n)
     {
         cgl_widget_set_offset(t->to->root, tdx, tdy);
     }
+    nav__apply_fade(n);
+}
+
+/**
+ * Undo the navigation a running transition had already committed, and end it.
+ *
+ * This is the second half of "reversing in flight" -- the first is
+ * `nav__try_reverse()`, which re-aims the tween. A transition playing backwards ends
+ * at p == 0, which is the state **before** the navigation, so the exit has to put the
+ * widget tree and the stack back rather than complete the navigation.
+ *
+ * **Every branch here is the mirror image of one branch of `nav__apply()` plus the
+ * matching branch of `nav__finish()`**, and it has to stay that way: the undo of a
+ * PUSH is exactly what a POP does, lifecycle and all.
+ *
+ *   PUSH undone -> the arriving page leaves again: on_resume(from), on_exit(to), then
+ *                  detach + destroy (to); the stack goes back to its old depth.
+ *   POP undone  -> the popped page comes back on top: on_pause(to), on_enter(from);
+ *                  the stack is restored. It was never destroyed (a POP destroys at
+ *                  the *end* of its transition, see nav__finish), which is precisely
+ *                  what makes a POP reversible while a completed POP is not.
+ *
+ * REPLACE is deliberately **not** reversible: undoing it would have to destroy the
+ * page `nav__apply()` just attached *and* re-attach the one it took out, and "half of
+ * a replace" is not a state worth a second code path. `nav__try_reverse()` never
+ * produces it, so the request falls back to the documented behaviour (finish, then
+ * apply).
+ */
+static void nav__abort(cgl_page_nav_t *n)
+{
+    cgl_page_trans_t *t = &n->trans;
+    cgl_page_t *from = t->from;
+    cgl_page_t *to = t->to;
+
+    /* Clear the visual state first, while both roots are still attached and can be
+       told to go home. */
+    if ((from != NULL) && (from->root != NULL))
+    {
+        cgl_widget_set_offset(from->root, 0, 0);
+        cgl_widget_set_warp(from->root, NULL);
+    }
+    if ((to != NULL) && (to->root != NULL))
+    {
+        cgl_widget_set_offset(to->root, 0, 0);
+        cgl_widget_set_warp(to->root, NULL);
+    }
+    n->warp.progress_q8 = 0u;
+    t->fade_q8 = 0u;
+    t->fade = (uint8_t)CGL_FADE_NONE;
+
+    switch (t->kind)
+    {
+    case CGL_NAV_PUSH:
+        if ((n->depth > 0u) && (n->stack[n->depth - 1u] == to))
+        {
+            n->depth--;
+            n->stack[n->depth] = NULL;
+        }
+        if (from != NULL)
+        {
+            nav__show(from, true);
+            if (from->root != NULL)
+            {
+                cgl_widget_raise(from->root);
+            }
+            if ((from->vt != NULL) && (from->vt->on_resume != NULL))
+            {
+                from->vt->on_resume(from, to);
+            }
+        }
+        if (to != NULL)
+        {
+            if ((to->vt != NULL) && (to->vt->on_exit != NULL))
+            {
+                to->vt->on_exit(to, from);
+            }
+            /* The arriving page never really arrived: it leaves the host and is
+               destroyed, so the same static storage can be created again. */
+            nav__detach_destroy(n, to);
+        }
+        break;
+
+    case CGL_NAV_POP:
+        if (to != NULL)
+        {
+            nav__show(to, false); /* it goes back to being covered */
+            if ((to->vt != NULL) && (to->vt->on_pause != NULL))
+            {
+                to->vt->on_pause(to, from);
+            }
+        }
+        if (from != NULL)
+        {
+            if (n->depth < (uint8_t)CGL_CFG_PAGE_STACK_MAX)
+            {
+                n->stack[n->depth] = from; /* put the popped page back on top */
+                n->depth++;
+            }
+            nav__show(from, true);
+            if (from->root != NULL)
+            {
+                cgl_widget_raise(from->root);
+            }
+            if ((from->vt != NULL) && (from->vt->on_enter != NULL))
+            {
+                from->vt->on_enter(from, to, (uint8_t)CGL_NAV_PUSH);
+            }
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    cgl_widget_raise(&n->fade.base);
+    t->from = NULL;
+    t->to = NULL;
+    t->active = false;
+    t->reversed = false;
+    t->trans = (uint8_t)CGL_TRANS_NONE;
+    /* An observation, and the reason `transitions` does not move for a reversal:
+       "why is my transition count lower than my key presses" has an answer. */
+    n->reversals++;
+
+    cgl_widget_invalidate_rect(n->area);
+}
+
+/**
+ * Try to handle the pending request as a **reversal** of the running transition.
+ *
+ * The rule is narrow on purpose: the request has to be the exact opposite of what is
+ * playing, on the same two pages. A POP while a PUSH is in flight, or a PUSH of the
+ * page a POP in flight is removing. Everything else is *not* a reversal, and falls
+ * back to the long-standing behaviour (run the running transition to completion
+ * immediately, then commit the request).
+ *
+ * @return true when the request was consumed as a reversal (the caller must not
+ *         commit it afterwards).
+ */
+static bool nav__try_reverse(cgl_page_nav_t *n)
+{
+    cgl_page_trans_t *t = &n->trans;
+    cgl_anim_t *a = &t->anim;
+    int32_t v = cgl_anim_value(a);
+    uint32_t left;
+
+    if ((t->trans == (uint8_t)CGL_TRANS_NONE) || (v <= 0) || (v >= (int32_t)CGL_ANIM_ONE_Q8))
+    {
+        return false; /* nothing running, or it is already at one of its ends */
+    }
+
+    if (!(((t->kind == (uint8_t)CGL_NAV_PUSH) && (n->req_kind == (uint8_t)CGL_NAV_POP)) ||
+          ((t->kind == (uint8_t)CGL_NAV_POP) && (n->req_kind == (uint8_t)CGL_NAV_PUSH) &&
+           (n->req_page == t->from))))
+    {
+        return false;
+    }
+
+    /* The request becomes the reversal: consume it, do not commit it. */
+    n->req_pending = false;
+    n->req_page = NULL;
+    n->req_arg = NULL;
+    n->req_has_spec = false;
+
+    t->reversed = true;
+    /* Re-aim the tween at 0 from wherever it is.
+       The **geometry** is continuous at the flip by construction: the same progress is
+       evaluated by the same function, so the page that was half-way in is exactly
+       half-way out on the next frame.
+       The remaining time is proportional to the remaining progress, and the forward
+       curve is reused as-is. That is a deliberate simplification and worth stating
+       exactly: the *positions* are continuous for any curve, but the *speed* is
+       continuous only for LINEAR -- a cubic coming back out is not the mirror of that
+       cubic going in. Building the mirror would need a second curve table and a
+       per-curve mirroring rule, to remove a kink the eye reads as "it turned around",
+       which is what actually happened. */
+    left = (uint32_t)(((uint32_t)a->dur_ms * (uint32_t)v) / (uint32_t)CGL_ANIM_ONE_Q8);
+    cgl_anim_start(a, v, 0, left, (cgl_ease_t)a->ease);
+
+    nav__layout(n);
+    cgl_widget_invalidate_rect(n->area);
+    return true;
 }
 
 static void nav__finish(cgl_page_nav_t *n)
 {
     cgl_page_trans_t *t = &n->trans;
+
+    if (t->reversed)
+    {
+        /* This transition was aimed backwards: reaching 0 means "the navigation did
+           not happen", not "it completed". */
+        nav__abort(n);
+        return;
+    }
 
     switch (t->kind)
     {
@@ -363,6 +578,8 @@ static void nav__finish(cgl_page_nav_t *n)
     t->to = NULL;
     t->active = false;
     t->fade_q8 = 0u;
+    t->fade = (uint8_t)CGL_FADE_NONE;
+    t->reversed = false;
     /* RESET destroys the departing page outright, so there is no "transition"
        to speak of; only count it when a transition really played. */
     if (t->trans != (uint8_t)CGL_TRANS_NONE)
@@ -468,17 +685,18 @@ static const cgl_page_trans_cfg_t *nav__subject_fx(uint8_t kind, cgl_page_t *fro
 /** Start a transition; when trans == NONE (or this class has duration 0) it
     finishes immediately. */
 static void nav__start(cgl_page_nav_t *n, cgl_page_t *from, cgl_page_t *to,
-                       uint8_t kind, uint8_t caller_trans)
+                       uint8_t kind, uint8_t caller_trans, const cgl_page_trans_spec_t *spec)
 {
     cgl_page_trans_t *t = &n->trans;
     /* The three transition decisions fall through in order: **the page's
-       declaration -> what the caller passed -> the per-action default / type
-       table**. No "per concrete type" branch is allowed here -- to change the
-       feel of one class call cgl_page_nav_set_transition_{duration,ease}(), to
-       change the feel of one page call cgl_page_set_trans_enter/leave(), and do
-       not add an if here. */
+       declaration -> what the caller passed (the enum argument, or a spec) -> the
+       per-action default / type table**. No "per concrete type" branch is allowed
+       here -- to change the feel of one class call
+       cgl_page_nav_set_transition_{duration,ease}(), to change the feel of one page
+       call cgl_page_set_trans_enter/leave(), and do not add an if here. */
     const cgl_page_trans_cfg_t *fx = nav__subject_fx(kind, from, to);
     uint8_t trans = caller_trans;
+    uint8_t fade = (spec != NULL) ? spec->fade : (uint8_t)CGL_FADE_NONE;
     uint16_t dur;
     cgl_ease_t ease;
 
@@ -505,17 +723,50 @@ static void nav__start(cgl_page_nav_t *n, cgl_page_t *from, cgl_page_t *to,
         }
     }
 
-    dur = ((fx != NULL) && (fx->dur_ms != (uint16_t)CGL_PAGE_FX_KEEP_MS)) ? fx->dur_ms
-                                                                        : nav__duration(n, trans);
-    ease = ((fx != NULL) && (fx->ease < (uint8_t)CGL_EASE_COUNT))
-               ? (cgl_ease_t)fx->ease
-               : nav__ease(n, trans);
+    /* * `CGL_TRANS_FADE` is not a motion: it means "the fade channel, and nothing
+       else". Mapping it onto the channel here is what removed that class's branch
+       from nav__layout(), and it is also why a spec can pair a real motion with the
+       channel and get a composed transition for free.
+       A spec's `fade` **adds** to this; it never removes it (a spec that says
+       `trans = FADE, fade = NONE` still fades -- the class *is* the channel). */
+    if (trans == (uint8_t)CGL_TRANS_FADE)
+    {
+        fade = (uint8_t)CGL_FADE_THROUGH;
+    }
+
+    if ((fx != NULL) && (fx->dur_ms != (uint16_t)CGL_PAGE_FX_KEEP_MS))
+    {
+        dur = fx->dur_ms; /* the page that moves has the last word */
+    }
+    else if ((spec != NULL) && (spec->dur_ms != (uint16_t)CGL_PAGE_FX_KEEP_MS))
+    {
+        dur = spec->dur_ms; /* then this particular navigation */
+    }
+    else
+    {
+        dur = nav__duration(n, trans); /* then the class's own value */
+    }
+
+    if ((fx != NULL) && (fx->ease < (uint8_t)CGL_EASE_COUNT))
+    {
+        ease = (cgl_ease_t)fx->ease;
+    }
+    else if ((spec != NULL) && (spec->ease < (uint8_t)CGL_EASE_COUNT))
+    {
+        ease = (cgl_ease_t)spec->ease;
+    }
+    else
+    {
+        ease = nav__ease(n, trans);
+    }
 
     t->from = from;
     t->to = to;
     t->kind = kind;
     t->trans = trans;
+    t->fade = fade;
     t->fade_q8 = 0u;
+    t->reversed = false;
 
     if ((trans == (uint8_t)CGL_TRANS_NONE) || (dur == 0u))
     {
@@ -560,9 +811,9 @@ static void fade__draw(cgl_widget_t *w, cgl_canvas_t *c)
     cgl_page_fade_t *f = (cgl_page_fade_t *)w;
 
     if ((f->nav == NULL) || !f->nav->trans.active ||
-        (f->nav->trans.trans != (uint8_t)CGL_TRANS_FADE))
+        (f->nav->trans.fade == (uint8_t)CGL_FADE_NONE))
     {
-        return; /* without a FADE transition this mask takes no part in drawing */
+        return; /* the fade channel is off: this mask takes no part in drawing */
     }
     cgl_canvas_fill_rect_blend_q8(c, w->frame, CGL_CFG_BG_COLOR, f->nav->trans.fade_q8);
 }
@@ -735,6 +986,11 @@ void cgl_page_nav_init(cgl_page_nav_t *n, const char *name, cgl_rect_t area)
     n->req_kind = 0u;
     n->req_trans = 0u;
     n->req_pending = false;
+    n->req_has_spec = false;
+    n->req_spec.trans = (uint8_t)CGL_TRANS_AUTO;
+    n->req_spec.fade = (uint8_t)CGL_FADE_NONE;
+    n->req_spec.ease = (uint8_t)CGL_PAGE_FX_KEEP_EASE;
+    n->req_spec.dur_ms = (uint16_t)CGL_PAGE_FX_KEEP_MS;
     n->req_dropped = 0u;
 
     n->trans.from = NULL;
@@ -742,6 +998,8 @@ void cgl_page_nav_init(cgl_page_nav_t *n, const char *name, cgl_rect_t area)
     n->trans.fade_q8 = 0u;
     n->trans.kind = 0u;
     n->trans.trans = 0u;
+    n->trans.fade = (uint8_t)CGL_FADE_NONE;
+    n->trans.reversed = false;
     n->trans.active = false;
     cgl_anim_init(&n->trans.anim);
 
@@ -781,6 +1039,7 @@ void cgl_page_nav_init(cgl_page_nav_t *n, const char *name, cgl_rect_t area)
     n->ease[(uint8_t)CGL_TRANS_S_IN] = (uint8_t)CGL_CFG_S_IN_EASE;
 
     n->transitions = 0u;
+    n->reversals = 0u;
 
     /* Default suction point: just below the midpoint of the bottom edge, which
        reads exactly like "sucked away by the Dock".
@@ -958,8 +1217,13 @@ const cgl_warp_t *cgl_page_nav_warp(const cgl_page_nav_t *n)
     return &n->warp;
 }
 
-bool cgl_page_nav_request(cgl_page_nav_t *n, cgl_nav_kind_t kind, cgl_page_t *page,
-                         cgl_trans_t trans, void *arg)
+/**
+ * Shared body of the two request entry points. `spec` may be NULL; when it is not, it
+ * is **copied** into the navigator (see the note on `req_spec` in cgl_page.h) and its
+ * `trans` is what the request carries.
+ */
+static bool nav__request(cgl_page_nav_t *n, cgl_nav_kind_t kind, cgl_page_t *page,
+                         cgl_trans_t trans, const cgl_page_trans_spec_t *spec, void *arg)
 {
     if (n == NULL)
     {
@@ -1010,6 +1274,35 @@ bool cgl_page_nav_request(cgl_page_nav_t *n, cgl_nav_kind_t kind, cgl_page_t *pa
         return false;
     }
 
+    /* * A descriptor is raw bytes -- a caller may have put anything in it -- so the
+       fields that select behaviour are sanitised here. Type and fade degrade to
+       "not declared"/"off" when out of range, which is the same choice
+       `page__fx_set()` makes for a page declaration; the curve is **clamped to
+       LINEAR** out of range, exactly like `page__fx_set()`, `cgl_anim_start()` and
+       `cgl_page_nav_set_ease()` do (an out-of-range curve has a safe default:
+       constant speed). `CGL_PAGE_FX_KEEP_EASE` (== `CGL_EASE_COUNT`) is *not* out of
+       range: it is the sentinel for "not declared". */
+    if (spec != NULL)
+    {
+        cgl_page_trans_spec_t clean = *spec;
+
+        if (clean.trans >= (uint8_t)CGL_TRANS_COUNT)
+        {
+            clean.trans = (uint8_t)CGL_TRANS_AUTO;
+        }
+        if (clean.fade >= (uint8_t)CGL_FADE_COUNT)
+        {
+            clean.fade = (uint8_t)CGL_FADE_NONE;
+        }
+        if (clean.ease > (uint8_t)CGL_EASE_COUNT)
+        {
+            clean.ease = (uint8_t)CGL_EASE_LINEAR;
+        }
+        n->req_spec = clean;
+        trans = (cgl_trans_t)clean.trans;
+    }
+    n->req_has_spec = (spec != NULL);
+
     /* The last request wins: pressing back twice in a row loses nothing and does
        not queue up a stack overflow. */
     n->req_page = page;
@@ -1018,6 +1311,18 @@ bool cgl_page_nav_request(cgl_page_nav_t *n, cgl_nav_kind_t kind, cgl_page_t *pa
     n->req_trans = (uint8_t)trans;
     n->req_pending = true;
     return true;
+}
+
+bool cgl_page_nav_request(cgl_page_nav_t *n, cgl_nav_kind_t kind, cgl_page_t *page,
+                         cgl_trans_t trans, void *arg)
+{
+    return nav__request(n, kind, page, trans, NULL, arg);
+}
+
+bool cgl_page_nav_request_spec(cgl_page_nav_t *n, cgl_nav_kind_t kind, cgl_page_t *page,
+                              const cgl_page_trans_spec_t *spec, void *arg)
+{
+    return nav__request(n, kind, page, (cgl_trans_t)CGL_TRANS_AUTO, spec, arg);
 }
 
 bool cgl_page_nav_push(cgl_page_nav_t *n, cgl_page_t *page)
@@ -1054,10 +1359,24 @@ static void nav__apply(cgl_page_nav_t *n)
     void *arg = n->req_arg;
     cgl_page_t *from;
     cgl_page_t *to;
+    /* * The descriptor is copied out **before** anything else runs. It cannot be
+       pointed at inside the navigator: `on_enter` / `on_create` below are allowed to
+       issue a new request, which would overwrite `n->req_spec` while nav__start() at
+       the end of this function still had to read it. Six bytes of stack is a cheaper
+       answer than a rule nobody would remember. */
+    cgl_page_trans_spec_t spec_copy;
+    const cgl_page_trans_spec_t *spec = NULL;
+
+    if (n->req_has_spec)
+    {
+        spec_copy = n->req_spec;
+        spec = &spec_copy;
+    }
 
     n->req_pending = false;
     n->req_page = NULL;
     n->req_arg = NULL;
+    n->req_has_spec = false;
 
     /* The commit of AUTO ("the page's declaration -> what the caller passed ->
        the per-action default") happens inside nav__start() -- that is the only
@@ -1168,7 +1487,7 @@ static void nav__apply(cgl_page_nav_t *n)
         break;
     }
 
-    nav__start(n, from, to, kind, trans);
+    nav__start(n, from, to, kind, trans, spec);
 }
 
 void cgl_page_nav_frame(cgl_page_nav_t *n, const cgl_clock_t *clk)
@@ -1178,13 +1497,18 @@ void cgl_page_nav_frame(cgl_page_nav_t *n, const cgl_clock_t *clk)
         return;
     }
 
-    /* * If a new request arrives while a transition is still running, first run
-       the old transition to completion **immediately**.
-       It must not simply be overwritten: nav__finish() is what "hides /
-       destroys the departing page and zeroes the offset", and skipping it would
-       leave that page in the tree forever (and carrying a non-zero offset).
-       Finish it first, then commit the new request, and the state is clean. */
-    if (n->trans.active && n->req_pending)
+    /* * If a new request arrives while a transition is still running, the first thing
+       to try is a **reversal**: a request that is the exact opposite of what is
+       playing (a POP while a PUSH is in flight, or a PUSH of the page a POP in
+       flight is removing) is played backwards from where it is, and the navigation
+       is undone when it reaches the start. That is the only form in which input
+       reaches the navigator during a transition (see cgl_page_nav_event()).
+       Anything else keeps the long-standing behaviour: run the old transition to
+       completion **immediately** first. It must not simply be overwritten --
+       nav__finish() is what "hides / destroys the departing page and zeroes the
+       offset", and skipping it would leave that page in the tree forever (and
+       carrying a non-zero offset). Finish it first, then commit the new request. */
+    if (n->trans.active && n->req_pending && !nav__try_reverse(n))
     {
         cgl_anim_finish(&n->trans.anim);
         nav__finish(n);
@@ -1224,8 +1548,20 @@ bool cgl_page_nav_event(cgl_page_nav_t *n, const cgl_event_t *ev)
     }
     if (n->trans.active)
     {
-        return false; /* input lock: no operations are accepted during a transition,
-                         so navigation cannot pile up */
+        /* * Input stays locked -- with exactly one hole, and it is not a general
+           "allow input during transitions": the event that **undoes the transition
+           that is running** is accepted, and nothing else.
+           A BACK while a PUSH is in flight is the case that matters: the user saw a
+           page start to arrive and changed their mind, which is a completely normal
+           thing to do within the 220-300 ms a transition takes, and answering it with
+           "ignored" (or with a second, queued animation) both feel broken.
+           A BACK during a POP is *not* accepted: undoing it would mean re-entering a
+           page that has already been destroyed, which is not undoable in this model. */
+        if ((ev->kind == CGL_EV_BACK) && (n->trans.kind == (uint8_t)CGL_NAV_PUSH) && (n->depth > 1u))
+        {
+            return cgl_page_nav_request(n, CGL_NAV_POP, NULL, CGL_TRANS_AUTO, NULL);
+        }
+        return false;
     }
     top = nav__top(n);
     if (top == NULL)
@@ -1240,6 +1576,11 @@ bool cgl_page_nav_event(cgl_page_nav_t *n, const cgl_event_t *ev)
        at that point it may want to "exit if pressed again". */
     if ((ev->kind == CGL_EV_BACK) && (n->depth > 1u))
     {
+        /* A long press arrives as KEY_LONG + BACK, so the BACK here belongs to that
+           gesture and a page cannot spend it on something else -- it pops, which is
+           what "hold to leave" means. A page that wants "hold to open the selected
+           item" at depth > 1 uses CGL_EV_KEY_DOUBLE, which arrives as one event with
+           nothing behind it, so there is no BACK to own (see cgl_page.h). */
         return cgl_page_nav_request(n, CGL_NAV_POP, NULL, (cgl_trans_t)CGL_TRANS_AUTO, NULL);
     }
 
@@ -1257,6 +1598,11 @@ bool cgl_page_nav_event(cgl_page_nav_t *n, const cgl_event_t *ev)
 uint32_t cgl_page_nav_transitions(const cgl_page_nav_t *n)
 {
     return (n == NULL) ? 0u : n->transitions;
+}
+
+uint32_t cgl_page_nav_reversals(const cgl_page_nav_t *n)
+{
+    return (n == NULL) ? 0u : (uint32_t)n->reversals;
 }
 
 uint32_t cgl_page_nav_dropped(const cgl_page_nav_t *n)

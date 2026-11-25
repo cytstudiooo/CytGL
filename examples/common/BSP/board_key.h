@@ -34,16 +34,30 @@
   *          cgl_screen_frame(&screen, dt);
   *      }
   *
-  *  Events (the complete timeline of one key press):
-  *
-  *      press    DOWN --(600 ms)--> LONG --(every 200 ms)--> REPEAT --> ...
-  *      release  UP
-  *
-  *  Short press = DOWN + UP; long press = DOWN + LONG (+ REPEAT...) + UP.
-  *  Pages use these four events to implement single-key interaction such as
-  *  "short press moves, long press confirms".
+*  Events (the complete timeline of one key press):
+ *
+ *      press    DOWN --(600 ms)--> LONG --(every 200 ms)--> REPEAT --> ...
+ *      release  UP
+ *
+ *  Short press = DOWN + UP; long press = DOWN + LONG (+ REPEAT...) + UP.
+ *  Pages use these four events to implement single-key interaction such as
+ *  "short press moves, long press confirms".
+ *
+ *  A **double tap** is two short presses whose releases are no more than
+ *  BOARD_KEY_DOUBLE_MS apart. It is recognised **here**, at the only layer that
+ *  knows the timing, and reported as BOARD_KEY_DOUBLE -- which *replaces* the
+ *  second UP, so one double tap is DOWN, UP, DOWN, DOUBLE:
+ *
+ *      tap   DOWN UP          -> one action
+ *      2xtap DOWN UP DOWN DOUBLE -> one action, then a different one
+ *
+ *  The replacement is the whole point. If the second UP were posted as well, a
+ *  page acting on UP would have applied its tap action twice before the double
+ *  tap could mean anything -- and a page that has to undo that (by remembering
+ *  where the cursor was) is a page whose correctness depends on a gesture it
+ *  cannot see the end of.
   ******************************************************************************
-  */
+ */
 #ifndef BOARD_KEY_H
 #define BOARD_KEY_H
 
@@ -59,7 +73,14 @@ typedef enum
     BOARD_KEY_LONG,      /**< held longer than BOARD_KEY_LONG_MS, sent once     */
     BOARD_KEY_REPEAT,    /**< repeat while the long press is held, once every
                               BOARD_KEY_REPEAT_MS                              */
-    BOARD_KEY_UP         /**< released                                         */
+    BOARD_KEY_UP,        /**< released                                         */
+    /**
+     * The second release of a **double tap** (see BOARD_KEY_DOUBLE_MS). It
+     * **replaces** that release's BOARD_KEY_UP: the two short presses produce
+     * DOWN, UP, DOWN, DOUBLE and no second UP, so a page that treats a tap as one
+     * action cannot have that action applied twice by one double tap.
+     */
+    BOARD_KEY_DOUBLE
 } board_key_event_t;
 
 /** Debounce window: the level must stay stable this long to be believed. */
@@ -68,6 +89,17 @@ typedef enum
 #define BOARD_KEY_LONG_MS 600u
 /** Repeat period after a long press. */
 #define BOARD_KEY_REPEAT_MS 200u
+/**
+ * How long after a release a second short press still counts as its partner.
+ *
+ * 300 ms is the conventional figure (Windows and macOS both default to 500 ms
+ * for a mouse, but they are sampled at 125 Hz on a device that also has a
+ * cursor; a wrist-sized UI wants a shorter one). It must stay **below
+ * BOARD_KEY_LONG_MS**, and it is measured release-to-press rather than
+ * press-to-press: the first release is the earliest moment at which "this was a
+ * tap" is known, so it is the only timestamp available without delaying the tap.
+ */
+#define BOARD_KEY_DOUBLE_MS 300u
 
 /** Reset the state machine. The pin configuration is done by CubeMX (the
     .ioc); no hardware initialisation happens here. */
@@ -90,6 +122,12 @@ uint32_t board_key_hold_ms(void);
 /** Total number of presses since power-up (for observation, and usable as a
     random seed). */
 uint32_t board_key_presses(void);
+
+/** Total number of double taps recognised since power-up (for observation).
+    A uint16_t, so it wraps at 65 535: it is a counter for watching behaviour on
+    the bench, not an identity, and the same reasoning that made
+    `cgl_page_nav_t::reversals` a uint16_t applies here. */
+uint32_t board_key_doubles(void);
 
 /** Reset the state machine (for tests; not needed on the real target). */
 void board_key_reset_state(void);

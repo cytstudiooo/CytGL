@@ -77,11 +77,14 @@
   *                         clock is still running" simply cannot happen.
   *      on_frame(clk)      only the top page receives it, exactly once per frame.
   *                         Tweens, state machines and label refreshes go here.
-  *      on_event(ev)       only the top page receives it, and **input is locked
-  *                         during a transition** (otherwise the user could stack
-  *                         three levels of navigation halfway through).
-  ******************************************************************************
-  */
+ *      on_event(ev)       only the top page receives it, and **input is locked
+ *                         during a transition** (otherwise the user could stack
+ *                         three levels of navigation halfway through). The single
+ *                         hole is the event that *undoes* the running transition: a
+ *                         BACK while a PUSH is in flight reverses it in place (see
+ *                         cgl_page_nav_event() and cgl_page_nav_reversals()).
+ ******************************************************************************
+ */
 #ifndef CGL_PAGE_H
 #define CGL_PAGE_H
 
@@ -212,6 +215,84 @@ typedef struct
 /** The "this item is not declared" sentinel of `cgl_page_trans_cfg_t` (`trans` uses `CGL_TRANS_AUTO`). */
 #define CGL_PAGE_FX_KEEP_EASE CGL_EASE_COUNT /**< curve: falls back to `nav->ease[]`        */
 #define CGL_PAGE_FX_KEEP_MS 0u              /**< duration: falls back to `nav->duration_ms[]` */
+
+/* -------------------------------------------------------------------------- */
+/* Composed transitions: a descriptor, and the fade channel                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The **fade channel**: blending the whole screen through the background, as an
+ * axis **independent of the motion**.
+ *
+ * Why this is a channel and not another `cgl_trans_t`. The ten transition classes
+ * are already a *product* of two things -- which way the pages move (slide /
+ * cover), and whether the pages move at all versus deform (genie / S / fade). Every
+ * "and also fade it" added to the enum would multiply that table: six motions times
+ * two fade settings is six new enum values, six new `duration_ms[]` cells, six new
+ * `ease[]` cells, and six new branches in `nav__layout()`. It would also make
+ * `CGL_TRANS_COUNT` grow, and that is the table the navigator pays for in RAM on a
+ * board with 80 bytes of it.
+ *
+ * A channel costs one byte in the running transition and one test in the layout
+ * pass, and gives the combinations for free: slide+fade, cover+fade, genie+fade.
+ */
+typedef enum
+{
+    CGL_FADE_NONE = 0, /**< the pages swap by position alone                          */
+    CGL_FADE_THROUGH,  /**< blend through the background: the whole screen is the
+                            background colour at the midpoint, so the swap happens
+                            off-screen and is invisible (this is what the
+                            `CGL_TRANS_FADE` class has always done) */
+    CGL_FADE_COUNT     /**< number of fade settings; out-of-range values are refused */
+} cgl_fade_t;
+
+/**
+ * A transition **described in full**: which motion, whether the fade channel runs
+ * as well, and (optionally) the curve and the duration.
+ *
+ * It exists so a caller can describe one navigation without touching global state:
+ *
+ * ```c
+ * static const cgl_page_trans_spec_t slide_and_fade = {
+ *     .trans = CGL_TRANS_SLIDE_LEFT, .fade = CGL_FADE_THROUGH,
+ *     .ease = CGL_EASE_OUT_CUBIC,   .dur_ms = 260u,
+ * };
+ * (void)cgl_page_nav_request_spec(nav, CGL_NAV_PUSH, page, &slide_and_fade, NULL);
+ * ```
+ *
+ * Before it, a caller had exactly one knob -- the `cgl_trans_t` argument -- and
+ * anything else ("this particular push is slower") meant mutating
+ * `cgl_page_nav_set_transition_duration()`, which changes every transition of that
+ * class everywhere.
+ *
+ * It is a **preference, not an override**, and it sits in the middle of the
+ * existing fall-through (see `cgl_page_trans_cfg_t`):
+ *
+ * | field    | `..._KEEP_*` means | and the order is |
+ * |---|---|---|
+ * | `trans`  | `CGL_TRANS_AUTO`   | the page's declaration -> **this** -> the per-action default |
+ * | `ease`   | `CGL_PAGE_FX_KEEP_EASE` | the page's declaration -> **this** -> `nav->ease[]` |
+ * | `dur_ms` | `CGL_PAGE_FX_KEEP_MS`   | the page's declaration -> **this** -> `nav->duration_ms[]` |
+ *
+ * WARNING: the page's declaration still wins, because it is the page that "moves"
+ * and `cgl_page_trans_cfg_t` is the page's own statement about itself. The spec is
+ * the *caller's* statement about this one navigation, so it ranks below it -- except
+ * for `CGL_TRANS_NONE`, which is not a style but "no animation" and keeps overriding
+ * everything (that rule predates this type and is unchanged).
+ *
+ * WARNING: `fade` has no counterpart on the page declaration, deliberately: adding
+ * one would grow `cgl_page_trans_cfg_t`, and every page object in the application
+ * pays for both its `enter` and its `leave` cell. A page that wants a fade composes
+ * it at the call site, or declares `trans = CGL_TRANS_FADE` (which implies the
+ * channel, see below).
+ */
+typedef struct
+{
+    uint8_t trans;   /**< cgl_trans_t; the geometry channel; `CGL_TRANS_AUTO` = not declared */
+    uint8_t fade;    /**< cgl_fade_t; **orthogonal** to `trans`                                */
+    uint8_t ease;    /**< cgl_ease_t, or `CGL_PAGE_FX_KEEP_EASE`                              */
+    uint16_t dur_ms; /**< milliseconds, or `CGL_PAGE_FX_KEEP_MS`                               */
+} cgl_page_trans_spec_t;
 
 struct cgl_page
 {
@@ -408,9 +489,25 @@ typedef struct
     cgl_page_t *from;   /**< leaving page (only hidden on PUSH, destroyed on POP/REPLACE) */
     cgl_page_t *to;     /**< entering page                                   */
     cgl_anim_t anim;    /**< 0..256 eased progress (from=0, to=256)          */
-    uint16_t fade_q8;  /**< mask opacity used by CGL_TRANS_FADE              */
+    uint16_t fade_q8;  /**< mask opacity of the fade **channel** (see cgl_fade_t) */
     uint8_t kind;      /**< cgl_nav_kind_t                                  */
     uint8_t trans;     /**< cgl_trans_t                                     */
+    /**
+     * The fade channel, **independent of `trans`** (see `cgl_page_trans_spec_t`).
+     * This is why `CGL_TRANS_FADE` no longer needs a branch of its own in the layout
+     * pass: that class is simply "no motion, channel on".
+     *
+     * WARNING: it cannot be folded into `trans` as a spare bit, because `trans` is an
+     * index into `duration_ms[]` / `ease[]` -- setting a bit in it would index
+     * somewhere else entirely.
+     */
+    uint8_t fade;      /**< cgl_fade_t                                      */
+    /**
+     * This transition is playing **backwards**: it was reversed in flight, so when it
+     * reaches 0 the navigation is **undone** rather than completed (see `nav__abort()`
+     * in cgl_page.c).
+     */
+    bool reversed;
     bool active;
 } cgl_page_trans_t;
 
@@ -435,6 +532,15 @@ struct cgl_page_nav
     uint8_t req_kind;
     uint8_t req_trans;
     bool req_pending;
+    /**
+     * The pending request's full description, when it came from
+     * `cgl_page_nav_request_spec()` (**copied**, not referenced: the caller's
+     * descriptor is usually a stack temporary, and the request outlives the call by
+     * up to one frame). `req_has_spec` distinguishes "no descriptor" from "a
+     * descriptor that declares nothing" (`trans = AUTO`, `fade = NONE`, both KEEP).
+     */
+    cgl_page_trans_spec_t req_spec;
+    bool req_has_spec;
     uint32_t req_dropped; /**< requests rejected because the target was illegal (for observation) */
 
     cgl_page_trans_t trans;
@@ -462,6 +568,14 @@ struct cgl_page_nav
      */
     uint8_t ease[CGL_TRANS_COUNT];
     uint32_t transitions; /**< number of completed transitions (for observation) */
+    /**
+     * Number of transitions that were **reversed in flight** and therefore never
+     * completed (`transitions` deliberately does not count those). It is a `uint16_t`
+     * rather than the `uint32_t` its neighbours use: it is an observation counter,
+     * not an identity, so wrapping at 65 535 costs nothing, and this navigator lives
+     * on a board with 80 bytes of RAM to spare (see the cost table in the manual).
+     */
+    uint16_t reversals;   /**< transitions reversed in flight (for observation) */
 
     /* deformation descriptor used by the GENIE_* transitions: it lives in the
        navigator (static, no heap), is attached to the root widget of the page
@@ -609,10 +723,32 @@ const cgl_warp_t *cgl_page_nav_warp(const cgl_page_nav_t *n);
 bool cgl_page_nav_request(cgl_page_nav_t *n, cgl_nav_kind_t kind, cgl_page_t *page,
                          cgl_trans_t trans, void *arg);
 
+/**
+ * Request one navigation **described by a spec** (see `cgl_page_trans_spec_t`):
+ * the motion, the fade channel, the curve and the duration, in one object.
+ *
+ * Same contract as `cgl_page_nav_request()` -- it only registers the intent, it is
+ * committed at the frame boundary, and the last request in a frame wins. The spec is
+ * **copied** into the navigator, so passing the address of a local is fine (and is
+ * the intended way to use it).
+ *
+ * @param spec NULL behaves exactly like `cgl_page_nav_request(..., CGL_TRANS_AUTO, arg)`.
+ * @return false for the same illegal requests as `cgl_page_nav_request()`.
+ */
+bool cgl_page_nav_request_spec(cgl_page_nav_t *n, cgl_nav_kind_t kind, cgl_page_t *page,
+                              const cgl_page_trans_spec_t *spec, void *arg);
+
 bool cgl_page_nav_push(cgl_page_nav_t *n, cgl_page_t *page);
 bool cgl_page_nav_replace(cgl_page_nav_t *n, cgl_page_t *page);
 bool cgl_page_nav_reset(cgl_page_nav_t *n, cgl_page_t *page);
-/** Go back one level. Returns false when the stack holds only one page (nowhere to go). */
+/**
+ * Go back one level. Returns false when the stack holds only one page (nowhere to go).
+ *
+ * WARNING: this is accepted **even while a transition is running**, when the running
+ * transition is the PUSH it would undo -- the navigator then reverses that transition
+ * in flight instead of ignoring the press (or of finishing it and starting a second
+ * one). See the note on `cgl_page_nav_event()`.
+ */
 bool cgl_page_nav_back(cgl_page_nav_t *n);
 
 /**
@@ -625,12 +761,49 @@ void cgl_page_nav_frame(cgl_page_nav_t *n, const cgl_clock_t *clk);
 /**
  * Hand one input event to the top page (on_event first; if it is not consumed,
  * then the widget tree dispatch).
- * Returns false and dispatches nothing during a transition -- input lock.
+ *
+ * **The input lock, and its one hole.** During a transition nothing is dispatched --
+ * that is the rule that stops a user from stacking three levels of navigation
+ * halfway through one. The single exception is the event that *undoes* the
+ * transition that is running: a `CGL_EV_BACK` while a PUSH is still in flight is
+ * accepted, and it **reverses that PUSH in place** (the arriving page goes back out
+ * the way it came, and the navigation is undone). Everything else -- including a
+ * BACK during a POP, and a BACK when a forward navigation is already committed --
+ * returns false as before, because there is no sensible "reverse" for it: undoing a
+ * POP means re-entering a page that has already been destroyed.
+ *
+ * **A second hole, and it is not about transitions: the BACK that belongs to a long
+ * press.** A port that expresses "hold to leave" as `CGL_EV_KEY_LONG` followed by
+ * `CGL_EV_BACK` (both reference boards do -- `port__poll_input()`) otherwise leaves a
+ * page no chance to act on the first half: the BACK is answered here, above the
+ * dispatch, so the page's own `KEY_LONG` handler would push a page that this BACK then
+ * takes away again.
+ *
+ * That hole is **not** papered over here. It is routed around instead, at the input
+ * layer: `CGL_EV_KEY_DOUBLE` (a double tap) arrives as a single event with no BACK
+ * behind it, so "tap moves the cursor, double tap opens it" works at **any** depth
+ * without the navigator having to know which page consumed what.
+ *
+ * WARNING: "reverse" means the *same* two pages, playing backwards. A BACK during a
+ * PUSH is not "ignore, then pop when it finishes" and not "finish, then pop" (that
+ * would play two animations for one key); the running transition is re-aimed from
+ * wherever it is back to 0. See `cgl_page_nav_reversals()`.
+ *
+ * NOTE: a long press arrives as **two** events (`CGL_EV_KEY_LONG` then
+ * `CGL_EV_BACK`, from `port__poll_input()` on both reference boards), so a page that
+ * consumes the `KEY_LONG` has already spent the gesture and the `BACK` behind it still
+ * pops. There is deliberately **no** flag recording "the page consumed that long
+ * press" -- a page that wants "hold to open the selected item" at depth > 1 uses
+ * `CGL_EV_KEY_DOUBLE` instead, which arrives as one event with nothing behind it. See
+ * section 29.8 of the manual.
  */
 bool cgl_page_nav_event(cgl_page_nav_t *n, const cgl_event_t *ev);
 
-/** Number of completed transitions. */
+/** Number of completed transitions. A transition that was reversed in flight is **not** counted here. */
 uint32_t cgl_page_nav_transitions(const cgl_page_nav_t *n);
+
+/** Number of transitions that were reversed in flight (see `cgl_page_nav_event()`). Normally 0. */
+uint32_t cgl_page_nav_reversals(const cgl_page_nav_t *n);
 
 /** Number of requests rejected as illegal. */
 uint32_t cgl_page_nav_dropped(const cgl_page_nav_t *n);

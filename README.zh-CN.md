@@ -27,6 +27,7 @@ CytGL 以水平条带渲染屏幕并逐条推送给面板，因此不需要帧�
 ![动图演示](./examples/STM32G431CBU6_CytStudio_Demo/docs/images/gifs/menu.gif)
 ![动图演示](./examples/STM32G431CBU6_CytStudio_Demo/docs/images/gifs/trans.gif)
 ![动图演示](./examples/STM32G431CBU6_CytStudio_Demo/docs/images/gifs/clock.gif)
+![动图演示](./examples/STM32G431CBU6_CytStudio_Demo/docs/images/gifs/flip.gif)
 
 ## 1. 为什么采用条带渲染
 
@@ -45,11 +46,14 @@ CytGL 以水平条带渲染屏幕并逐条推送给面板，因此不需要帧�
 | 领域 | 内容 |
 |---|---|
 | 基础类型 | RGB565 颜色、点、矩形（两端闭区间）、输入事件、唯一的混合公式 |
-| 画布 | 条带画布，携带裁剪、平移与非线性变形；像素、线、矩形、圆盘、方点、位块传送；抗锯齿圆、粗线与圆弧；逐图元的墨色不透明度；组不透明度暂存区 |
+| 画布 | 条带画布，携带裁剪、平移与非线性变形；像素、线、矩形、圆盘、方点、位块传送；抗锯齿圆、粗线与圆弧；线性与径向颜色渐变（多色标）；逐图元的墨色不透明度；组不透明度暂存区 |
 | 整数数学 | 16 位角度、带线性插值的 Q8 正弦/余弦、极坐标映射、范围比例、整数平方根 |
 | 字体 | 8×16 与 12×24 ASCII 点阵字体，行优先，bit0 为最左像素 |
 | 控件树 | 绝对坐标的父子树、裁剪、剔除、子树平移、子树变形、命中测试、事件分发、单一全局损坏汇 |
-| 内置控件 | `cgl_panel`（背景/边框）、`cgl_label`（定长文本，自制整数格式化）、`cgl_bar`（任意有符号范围、两种取向、边框、分段、补间值） |
+| 布局 | `cgl_layout`：一次性 frame 布局——带对齐的打包、行末齐平的等分、支持跨行跨列的网格。只计算 frame，因此没有任何控件知道它的存在 |
+| 效果 | `cgl_blur`：由几何闭式算出的羽化矩形与圆盘（与带无关，因此软边和阴影没有接缝、也不需要暂存区）、用于毛玻璃的带内盒式模糊加蒙版（水平方向精确、垂直方向受带限制——被这条限制卡住的调用会被计数），以及建立在软边图形上的 `cgl_shadow` 控件 |
+| 内置控件 | `cgl_shadow`（投影：必须是更早的兄弟，因为面板的 `CGL_WF_CLIP` 不让它画到自己的 frame 之外）、`cgl_panel`（背景/边框）、`cgl_label`（定长文本，自制整数格式化）、`cgl_bar`（任意有符号范围、两种取向、边框、分段、补间值）、`cgl_button`（按下/释放/禁用、圆角、可选渐变、触摸 + 焦点按键、点击回调）、`cgl_slider`（可拖拽、任意有符号范围、两种取向）、`cgl_toggle`（带动画的开关：同一个补间驱动旋钮位置与轨道颜色）、`cgl_icon`（可着色的 1 位掩码，与字体共用存储约定，整数倍放大、对齐）、`cgl_list`（基于调用者拥有条目数组的滚动列表：游标、整行滚动、点按与拖拽的仲裁、滚动条） |
+| 输入 | `cgl_touch`：单指手势识别器——点按、长按、拖拽（begin/move/end）、四向滑动——建立在原始 `CGL_EV_TOUCH_*` 事件流之上，另有两个一行调用的辅助函数把滑动变成页面导航。它从不消费事件，因此一个页面既能拥有滑条、又能用滑动导航 |
 | 径向工具箱 | `cgl_arc`：覆盖率渐变、渐细抗锯齿指针光栅器、带可选烘焙表的着色径向表面、圆环仪表控件、五个画布图元的不透明度包装 |
 | 表盘 | `cgl_watch`：着色盘面、嵌入式凹槽、分度环、三根渐细指针、轴心，可选彗尾与玻璃罩；自带时基与计数日历，无需 RTC |
 | 显示 | 驱动虚表、双缓冲条带呈现与异步像素推送、损坏累积 |
@@ -75,10 +79,11 @@ CytGL 以水平条带渲染屏幕并逐条推送给面板，因此不需要帧�
 
 | 效果 | 引擎 | 绘制器 |
 |---|---|---|
-| 定点 2.5D 物理与投影 | `cgl_phys2d`（Q12.4 圆盘世界、均匀网格粗筛、非弹性求解器、仅用于表现的竖直轴）、`cgl_iso2d`（正交相机拟合、计数排序深度顺序）、`cgl_iso2d_phys2d`（唯一的桥） | 应用自行绘制，或使用模块的碎裂绘制器 |
+| 定点 2.5D 物理与投影 | `cgl_phys2d`（Q12.4 圆盘世界、均匀网格粗筛、非弹性求解器、仅用于表现的竖直轴、世界级时间缩放、可选的距离约束——软弹簧与刚性连杆——以及可选的静态胶囊障碍物，后者完全不进粗筛）、`cgl_iso2d`（正交相机拟合、计数排序深度顺序）、`cgl_iso2d_phys2d`（唯一的桥） | 应用自行绘制，或使用模块的碎裂绘制器 |
 | 粒子云 | `cgl_particles`（Q8.8，每粒子 12 字节，环绕相机，倒数表透视除法，生成的正弦表） | `cgl_particles_view` |
 | 碎裂场景 | `cgl_debris`（位图到刚体云、相机拟合、SMASH/SETTLE 循环） | `cgl_debris_view` |
 | 重力球 | `cgl_bounce`（半隐式重力、四壁、恢复系数、按身份自愈） | `cgl_bounce_view` 与一个独立小球控件 |
+| 可编程粒子发射器 | `cgl_emitter`（Q12.4 屏幕空间、每粒子 16 字节、发射描述符、速率、可变寿命、随生命变化的颜色渐变、一个碰撞区域与可选回调） | `cgl_emitter_view`（三种绘制模式、逐粒子不透明度） |
 
 引擎的编译单元只包含 C 自由标准库头文件。绘制器文件是唯一包含 `cgl_canvas.h` 的部分，且只在构建图中存在框架时才被加入模块目标。
 
@@ -126,7 +131,17 @@ ctest --test-dir build/host --output-on-failure
 ctest --test-dir build/host -R alpha_test --output-on-failure   # 单个测试
 ```
 
+`CMakePresets.json` 把常见配置命名下来（`minimal`、`with-physics`、`with-all-ext`、`host-test`），
+这样它们不必再被记成一组 `-D` 开关；每个预设写进自己的 `build/<preset>/` 目录：
+
+```bash
+cmake --list-presets
+cmake --preset host-test && cmake --build --preset host-test && ctest --preset host-test
+```
+
 测试编译并运行真实的框架源码，只把显示驱动替换为写入内存数组的模拟实现，因此断言检查的就是出货代码路径。渲染类测试还会写出可直接打开的 `frameNN.ppm` 与 `.bmp` 快照。面板驱动与条带呈现之间的唯一接缝是 `cgl_display_drv_t` 虚表，这正是上述做法得以成立的原因。
+
+同一套模拟面板也支撑 `tests/anim_frames.c`：它按固件节拍录制某个演示场景的**每一帧**。里程碑式快照回放起来像幻灯片，而逐帧录制才是动图的输入，`tools/make_gifs.ps1` 会把它变成 GIF（见第 9 节）。
 
 ---
 
@@ -311,6 +326,47 @@ cgl_page_set_trans_enter(page, CGL_TRANS_COVER_UP, CGL_PAGE_FX_KEEP_EASE, CGL_PA
 
 解析顺序为：页面声明 → 调用者的请求 → 动作默认值。唯一的例外是显式传入的 `CGL_TRANS_NONE`，它总是优先，从而保证"这次瞬间切换"始终可表达。
 
+### 组合转场，以及中途反向下
+
+转场也可以用 `cgl_page_trans_spec_t` 与 `cgl_page_nav_request_spec()` **完整描述**——运动、淡出、曲线与时长：
+
+```c
+static const cgl_page_trans_spec_t slide_and_fade = {
+    .trans = CGL_TRANS_SLIDE_LEFT, .fade = CGL_FADE_THROUGH,
+    .ease  = CGL_EASE_OUT_CUBIC,   .dur_ms = 260u,
+};
+cgl_page_nav_request_spec(nav, CGL_NAV_PUSH, page, &slide_and_fade, NULL);
+```
+
+**淡出是一个与运动正交的通道**，不是第十三个枚举值：它的代价是运行中那个转场里的一个字节加
+上布局 pass 里的一次判断，换来的是 slide+fade、cover+fade、genie+fade 全部免费
+（`CGL_TRANS_FADE` 就是"这个通道开着、且没有运动"）。
+
+转场还可以在**运行中途反向**：输入锁只留一个洞——`PUSH` 期间的一个 `CGL_EV_BACK`——它会把
+补间从当前位置重新瞄准回 0，从而**撤销**这次导航而不是完成它；翻转瞬间的几何是构造性连续的。
+`cgl_page_nav_reversals()` 计入这些，`cgl_page_nav_transitions()` 不计。
+
+### 演示页
+
+三个建立在以上全部能力之上的页面，由同一个开关（`App/app_fx_config.h` 里的 `APP_FX_SHOWCASE`）
+把关：**gallery**（布局引擎、渐变、软边、带内模糊、阴影，以及列表 / 滑条 / 开关 / 图标控件）、
+**粒子 + 手势**（一团火焰、一道扫动的喷泉，以及一个由识别出的 TAP 在触点触发的速率 0 爆发）、
+**刚体**（四条胶囊围成的围栏、一个刚性连杆单摆、一根"拉向运动学指针"的弹簧式拖拽，以及世界
+自己的时间缩放）。H563 示例构建它们；G431 示例把开关设为 0，`--gc-sections` 会一个字节不剩地
+全部丢掉。
+
+两条来自第一次上手的实测问题也记在这里，因为它们是关于**框架怎么被使用**的事实，而不是演示页的
+细节。其一，这块板上那颗按键的时间轴是
+`KEY_DOWN -> （600 ms）KEY_LONG + CGL_EV_BACK -> （200 ms）KEY_REPEAT`，而端口把长按转成"返回"、
+导航器凭它弹掉**被压入的页面**——于是被压入的页面永远收不到 repeat，"长按滚动"在这块板上不存在
+（两个页面曾把它当功能写着，实际一次都没跑过）。现在 gallery 的一次轻触既走一行游标，又通过框架
+自己的按键路径按下聚焦的按钮；showcase 的游标靠"每次被交还屏幕时前移一格"让三个演示页都能用一个
+按键走到。其二，带渲染器会把一个控件按它落进的**受损带**数重复绘制，所以一块覆盖视口的**径向**
+渐变每帧要被计 38 次：1.4–2.2 ms 的宿主 CPU，而在 POP 默认的"吸入"（warp）转场下同一块渐变是
+144 ms 一块屏（8326× 平铺填充），进出场因此卡到 130 ms/帧。换成垂直渐变（径向画笔留在 gallery 的
+卡片上）之后，粒子页稳态 0.22–0.25 ms、进出场约 0.3 ms，并且变成**总线受限**的：每帧 49 173 像素 =
+62 MBits/s 上 12.69 ms。方法、数字与复现命令见手册 28.6 与 `tests/perf_host_test.c`（`perf_probe`）。
+
 ### 组不透明度
 
 ```c
@@ -330,29 +386,40 @@ include/cytgl/           框架公共 API
   cgl_types.h            RGB565 颜色、点、矩形、事件、混合公式
   cgl_math.h             整数三角、极坐标映射、整数平方根
   cgl_canvas.h           条带画布、软件光栅化、变形、墨色不透明度
+  cgl_gradient.h         整数颜色渐变：线性与径向、多色标
+  cgl_blur.h             软边、投影、带内盒式模糊（磨砂）
   cgl_font.h             点阵字体
   cgl_widget.h           保留模式控件树
+  cgl_layout.h           一次性 frame 布局：打包与网格
   cgl_panel.h            内置控件：背景与边框容器
   cgl_label.h            内置控件：文本标签
   cgl_bar.h              内置控件：进度与电平条
+  cgl_button.h           内置控件：按钮（触摸 + 焦点按键）
+  cgl_slider.h           内置控件：可拖拽滑条
+  cgl_toggle.h           内置控件：带动画过渡的开关
+  cgl_icon.h             内置控件：可着色的 1 位图标掩码
+  cgl_list.h             内置控件：基于调用者数组的滚动列表
   cgl_arc.h              径向工具箱：着色表面、渐细指针、圆环仪表
   cgl_watch.h            内置控件：模拟表盘（建立在 cgl_arc 之上）
   cgl_display.h          显示虚表与条带呈现
   cgl_time.h             唯一的帧时钟
   cgl_anim.h             整数补间与 Q8 缓动曲线
   cgl_page.h             页面对象、导航栈、转场
+  cgl_touch.h            单指手势识别器（点按/长按/拖拽/滑动）
   cgl_screen.h           显示 + 时钟 + 页面 + 输入 = 一帧
   cgl_port.h             移植契约
 
 include/ext/             可选模块的公共 API，以 <ext/...> 引入
   cgl_ext_basis.h        共用的 Q12.4 约定与强制内联宏
-  cgl_phys2d.h           定点圆盘物理（含 2.5D 竖直轴）
+  cgl_phys2d.h           定点圆盘物理（含 2.5D 竖直轴、世界自己的时间缩放、可选的距离约束
+                         与可选的静态胶囊障碍物）
   cgl_iso2d.h            等轴测相机与计数排序深度顺序（不认识刚体）
   cgl_iso2d_phys2d.h     上述两层之间唯一的桥
   cgl_particles.h        Q8.8 粒子引擎（框架无关）
   cgl_debris.h           碎裂场景：位图到刚体云、相机拟合、循环
   cgl_bounce.h           重力球：重力、四壁、恢复系数
-  cgl_particles_view.h / cgl_debris_view.h / cgl_bounce_view.h   条带绘制器
+  cgl_emitter.h          可编程粒子发射器：描述符、速率、渐变、碰撞区域
+  cgl_particles_view.h / cgl_emitter_view.h / cgl_debris_view.h / cgl_bounce_view.h   条带绘制器
   cgl_*_config.h         编译期开关，按层拆分
 
 src/core/                纯逻辑，完全与硬件无关
@@ -411,7 +478,7 @@ Flash 与静态数据是 `arm-none-eabi-gcc` 14.3 的实测值；栈预留取自
 
 STM32H563RGT6 示例在另一块板卡上运行同一个应用（SPI1 配 GPDMA1 通道 0、PWM 背光、按键极性相反），这正是可移植性主张的验证方式：页面、面板驱动与按键状态机是共用的，每个工程只保留自己的生成代码、引脚映射与 DMA 引擎。
 
-在 CytStudio 中打开 `examples/STM32G431CBU6_CytStudio_Demo/CytGL.cproj` 即可构建该示例——CytStudio 自带固件所需的 ARM 工具链——或使用该工程自带的构建脚本。
+在 CytStudio 中打开 `examples/STM32G431CBU6_CytStudio_Demo/CytGL.cproj` 即可构建该示例——CytStudio 自带固件所需的 ARM 工具链——或使用该工程自带的构建脚本。该示例在 PC 上渲染的帧——若干静帧与七个动图——存放在 `examples/STM32G431CBU6_CytStudio_Demo/docs/images/`，同目录的 README 说明了每一张由哪条命令产生。
 
 ### 工具
 
@@ -422,7 +489,27 @@ STM32H563RGT6 示例在另一块板卡上运行同一个应用（SPI1 配 GPDMA1
 | `tools/mkparticletables.py` | 生成粒子引擎的正弦表与倒数表 |
 | `tools/mkwatchlut.c` | 打印表盘模块的默认盘面表，再粘贴回源码 |
 | `tools/ppm_view.ps1` | 在终端把 PPM 快照渲染为字符画，并提供针对单像素点阵的亮度阈值 |
+| `tools/ppm2gif.py` | 把一目录 PPM 帧打包成一个动图（后端是 GIF 编码器，需要 Pillow） |
+| `tools/make_gifs.ps1` | 一条命令跑完整条动图流水线：构建录制器、录制每个场景、编码每个 GIF |
 | `tests/test_image_out.c` | 唯一的图像写出实现：由 RGB565 缓冲写出 PPM 与 24 位 BMP |
+
+### 把动画做成 GIF
+
+`tests/anim_frames.c` 在模拟面板上驱动真实页面，把某个场景的每一帧写成 `NNNN.ppm`，并写出 `scene.txt` 清单（帧数、每帧延时、章节标记）。它由测试套件构建，但**不注册到 CTest**：它是录制器，每个场景几百帧，不能让 `ctest` 变成几十 MB 的图片转储。
+
+```powershell
+tools/make_gifs.ps1                                   # 全部场景 -> docs/images/gifs/*.gif
+tools/make_gifs.ps1 -Scenes clock,bullet -Scale 2     # 只录两个场景并放大 2 倍
+tools/make_gifs.ps1 -Scenes trans -KeepFrames         # 保留 PPM 帧以便逐帧检查
+```
+
+场景共七个：`menu`（滑动选择条）、`trans`（转场陈列：S_IN/S_OUT、GENIE_IN/OUT、COVER_UP）、`clock`（入场揭示与走动的秒针）、`flip`（翻页时钟：六张卡片同翻、逐秒翻一位、`:09→:10` 与短按整屏翻页）、`smash`（徽标被砸碎的一整轮）、`bullet`（子弹时间：撞击、冻结、环绕）、`overlay`（信息页作为半透明覆盖层）。编码器可以指向任意帧目录，因此既有测试的里程碑快照也能变成动图：
+
+```powershell
+build/host/anim_frames.exe bullet build/host/gifs/bullet
+python tools/ppm2gif.py build/host/gifs/bullet -o bullet.gif --colors 128 --dither none
+python tools/ppm2gif.py build/host/build -o transitions.gif --pattern "frame*.ppm" --delay-cs 8
+```
 
 ---
 

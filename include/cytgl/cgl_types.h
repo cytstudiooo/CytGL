@@ -97,6 +97,24 @@ CGL_AINLINE cgl_color_t cgl_color_blend_q8(cgl_color_t dst, cgl_color_t src,
 }
 
 /* --------------------------------------------------------------------------
+ * Colour interpolation: the point t (Q8) of the way along the a->b segment.
+ *
+ * t = 0 returns `a` exactly, t = 256 returns `b` exactly. It is the *other*
+ * meaning of the same per-channel weighted mean that `cgl_color_blend_q8()`
+ * computes: there "how much of src over dst", here "where between a and b".
+ * It is therefore a call and not a second copy of the channel arithmetic --
+ * a gradient that disagreed with a blend by one LSB per channel would be a
+ * seam nobody could find by looking at either one, which is the same reason
+ * the blend formula itself lives in exactly one place.
+ *
+ * Like the blend it truncates (>>8), so the error is at most 1 LSB per channel.
+ * ------------------------------------------------------------------------ */
+CGL_AINLINE cgl_color_t cgl_color_lerp_q8(cgl_color_t a, cgl_color_t b, uint16_t t_q8)
+{
+    return cgl_color_blend_q8(a, b, t_q8);
+}
+
+/* --------------------------------------------------------------------------
  * Geometry. All coordinates are signed and expressed in screen pixels.
  * Rectangles are inclusive on both edges: width == x1 - x0 + 1.
  * ------------------------------------------------------------------------ */
@@ -203,6 +221,23 @@ CGL_AINLINE cgl_rect_t cgl_rect_translate(cgl_rect_t r, cgl_point_t d)
     return o;
 }
 
+/* Grow a rectangle by `d` on every side (negative `d` shrinks it, and may make it
+   empty -- which is why it is a normal rectangle and not a special case). It is
+   the one operation every "this widget decorates outside its frame" needs: a
+   soft edge, a shadow, a halo all describe themselves as "the shape, plus a
+   reach", and cgl_canvas_src_window()/the culler both want the grown box. Note
+   that the arithmetic is on int16 -- a rectangle already at the edges of the
+   coordinate space is what it is, and this is not a clipping oracle. */
+CGL_AINLINE cgl_rect_t cgl_rect_inflate(cgl_rect_t r, int16_t d)
+{
+    cgl_rect_t o;
+    o.x0 = (int16_t)(r.x0 - d);
+    o.y0 = (int16_t)(r.y0 - d);
+    o.x1 = (int16_t)(r.x1 + d);
+    o.y1 = (int16_t)(r.y1 + d);
+    return o;
+}
+
 /* --------------------------------------------------------------------------
  * Input events.
  *
@@ -219,6 +254,23 @@ typedef enum
     CGL_EV_KEY_REPEAT, /**< auto-repeat while held                          */
     CGL_EV_KEY_LONG,   /**< held past the threshold, emitted **once only**   */
     CGL_EV_KEY_UP,     /**< released (hold_ms = the full duration held)     */
+    /**
+     * A **double tap**: the second release of two short presses close enough in
+     * time. The pair is resolved by the **input layer** (the port), not here --
+     * `board_key.c` is where the timing lives, so a port that has no notion of
+     * "double" simply never produces this kind.
+     *
+     * The event sequence a double tap produces is `KEY_DOWN, KEY_UP, KEY_DOWN,
+     * CGL_EV_KEY_DOUBLE`: the **second `KEY_UP` is replaced** by this event, not
+     * followed by it. A page that acts on `KEY_UP` therefore sees a double tap as
+     * "one tap, then open", and the one action a double tap means (open) can never
+     * be preceded by the action a single tap means (move) happening twice.
+     *
+     * This is what makes it a usable "open" gesture on a single-key board, where
+     * the alternative -- a long press -- collides with the `CGL_EV_BACK` that
+     * ports send behind `CGL_EV_KEY_LONG` to mean "leave". See cgl_page.h.
+     */
+    CGL_EV_KEY_DOUBLE,
     CGL_EV_TOUCH_DOWN,
     CGL_EV_TOUCH_MOVE,
     CGL_EV_TOUCH_UP,

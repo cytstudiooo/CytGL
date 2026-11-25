@@ -47,6 +47,14 @@
 18. 构建、测试与工具
 19. 完整示例：一个可运行的应用骨架
 20. 故障排查速查表
+21. 颜色渐变、一次性布局与按钮
+22. 手势，以及需要手势的控件
+23. 软边、阴影与带内模糊
+24. 可编程粒子：屏幕空间发射器
+25. 物理扩展：世界自己的时钟与距离约束
+26. 静态胶囊：从不进入粗筛的墙
+27. 图标与列表：最后两个控件
+28. 组合转场、转场中途反向、演示页，以及帧预算的一次实测
 附录 A 公共头文件与职责索引
 附录 B 编译期配置宏索引
 附录 C 可观测计数器索引
@@ -110,16 +118,23 @@ include/cytgl/          框架公共 API（对外交付物）
   cgl_types.h           RGB565 颜色、点、矩形、输入事件
   cgl_math.h            整数三角与定点辅助
   cgl_canvas.h          条带画布 + 软件光栅化（含 warp 变形）
+  cgl_gradient.h        整数颜色渐变：线性 + 径向，多色标
+  cgl_blur.h            软边、投影、带内盒式模糊（磨砂）
   cgl_font.h            点阵字体
   cgl_widget.h          保留模式控件树
+  cgl_layout.h          一次性 frame 布局（堆叠 + 网格）
   cgl_panel.h           内置控件：背景/边框容器
   cgl_label.h           内置控件：文本标签
   cgl_bar.h             内置控件：进度/电平条
+  cgl_button.h          内置控件：按钮（框架中第一个接收输入的控件）
+  cgl_slider.h          内置控件：可拖拽滑条
+  cgl_toggle.h          内置控件：带动画过渡的开关
   cgl_arc.h             径向工具箱：着色面、渐细指针、圆环仪表
   cgl_watch.h           内置控件：模拟表盘（依赖 cgl_arc）
   cgl_display.h         显示驱动虚表 + 带呈现流水线
   cgl_time.h            唯一的时钟
   cgl_anim.h            整数补间 + Q8 缓动曲线
+  cgl_touch.h           单指手势识别器（点按/长按/拖拽/滑动）
   cgl_page.h            页面对象、导航栈、转场
   cgl_screen.h          显示 + 时钟 + 页面 + 输入 = 一帧
   cgl_port.h            移植契约（使用者需要实现的部分）
@@ -141,7 +156,7 @@ src/port/               移植胶水层（不含任何硬件代码，含一份�
 src/ext/                可选扩展模块的引擎实现（从不进入 libcytgl.a）
 
 tests/                  宿主（PC）回归测试，逐像素断言真实框架代码
-tools/                  资源生成与检查工具（字形、徽标、粒子表、快照查看）
+tools/                  资源生成与检查工具（字形、徽标、粒子表、快照查看、GIF 编码与流水线）
 examples/               完整应用示例：两个 STM32 板级工程 + 共用应用代码
 ```
 
@@ -548,6 +563,8 @@ cgl_port_post_event(&g_port, &ev);   /* 等价于 cgl_screen_post_event(cgl_port
 
 参考示例展示了单按键的处理方式：一次长按被转换为 `CGL_EV_KEY_LONG` 后紧跟一个 `CGL_EV_BACK`，于是"长按返回"不需要每个页面各自实现。
 
+触摸比按键多一步，因为"手指的运动"本身不是一个事件：`cgl_touch`（22.1 节）把 `CGL_EV_TOUCH_*` 事件流变成点按/长按/拖拽/滑动。它是纯粹的观察者——喂给它一个事件不会消费该事件——所以页面既喂它，又把同一个事件分发进控件树；这正是"一个页面既能拥有滑条、又能用滑动导航"的前提。
+
 ### 4.6 框架侧实例与 API
 
 ```c
@@ -697,6 +714,11 @@ typedef struct {
 | 宏 | 默认 | 作用 |
 |---|---|---|
 | `CGL_CFG_LABEL_MAX_TEXT` | 32 | 每个 `cgl_label_t` 的静态文本缓冲（含结尾 `\0`） |
+| `CGL_CFG_GRADIENT_STOPS` | 4 | 一个 `cgl_gradient_t` 的颜色标上限。色标表是描述符**内部**的数组，因此这 4 项是"每个渐变"的 Flash 开销（2 + 4×4 = 18 B），RAM 零开销；超出时 `cgl_gradient_add_stop()` 返回 false 并计入 `cgl_gradient_stops_dropped()` |
+| `CGL_CFG_GRADIENT_DITHER` | 1 | 渐变填充的 4×4 有序抖动（见 21.1"色带与有序抖动"）。16 B flash 矩阵、0 B RAM；置 0 时阈值恒为 0，即**与抖动加入之前完全相同的截断**，不是另一种舍入 |
+| `CGL_CFG_BUTTON_MAX_TEXT` | 16 | 每个 `cgl_button_t` 的静态标题缓冲（含结尾 `\0`）。比标签的短是有意的：按钮标题是"OK"/"Back"，且一个页面往往持有四五个按钮，每个省下的 16 B 会被付还四到五遍 |
+| `CGL_CFG_BLUR_MAX_RADIUS` | 16 | `cgl_canvas_box_blur()` 接受的最大半径。每个方向一遍的滑动窗口是这么大的一个栈数组（`2 x 16 + 1 = 33` 个像素 = 66 B，瞬态，一次一行），所以这个上限是物理的而不是风格上的；超过它会被**拒绝并计数**（`cgl_blur_rejected()`），而不是被悄悄钳位——因为“模糊出来比要求更锐利”与“这个参数没有作用”无法区分。**软边图形不受它限制**：它们的羽化是解析式斜坡，每像素 O(1)，可以和图形一样宽 |
+| `CGL_CFG_BLUR_PASSES` | 3 | `cgl_canvas_box_blur()` 每个方向的盒式遍数：一遍是真正的盒式滤波（梯形剖面，拐角可见），三遍已经足够接近高斯，在 5-6-5 屏上分辨不出差别。代价与这个数字成正比 |
 | `CGL_CFG_WIDGET_MAX_CHILDREN` | 16 | 单个控件的**直接**子控件上限。该限制被强制执行：超限时 `cgl_widget_add_child()` 返回 false，并计入 `cgl_widget_children_dropped()`。不占用额外 RAM（子链表在构建期遍历计数） |
 
 **径向模块开关**
@@ -736,6 +758,18 @@ typedef struct {
 | `CGL_CFG_WATCH_PULSE_MS` | 620 | 分钟跳变时的闪光时长 |
 | `CGL_CFG_WATCH_TRAIL_MS` | 2400 | 彗尾余辉时长。需大于一个跳动间隔数倍，否则"彗尾"只有一个亮点 |
 | `CGL_CFG_WATCH_SECOND_MODE` | 1 | `cgl_watch_anim_default()` 的初值：1 = 每秒一步的机械跳动，0 = 连续扫秒。注意这是**运行时字段** `cgl_watch_anim_t` 的初始值，应用可在设置界面中两者兼有 |
+
+**输入与手势（cgl_touch.h）**
+
+| 宏 | 默认 | 作用 |
+|---|---|---|
+| `CGL_CFG_TOUCH_SLOP_PX` | 6 | 把一次按压变成拖拽的位移。刻意大于 1 像素：手指从来不真正静止，slop 取 1 会让每次点按都变成一次永不触发的微拖拽 |
+| `CGL_CFG_TOUCH_SWIPE_MIN_PX` | 30 | 判定为滑动所需的主导轴最小位移 |
+| `CGL_CFG_TOUCH_SWIPE_MIN_SPEED_PX_S` | 500 | 判定为滑动所需的最小平均速度（像素/秒）。单独用距离会把"用一秒拖 200 px"判成滑动 |
+| `CGL_CFG_TOUCH_LONG_MS` | 600 | 长按阈值。与主流移动系统一致，因此"长按返回"的手感与用户另一只手上的手机相同 |
+| `CGL_CFG_TOGGLE_MS` | 160 | `cgl_toggle` 旋钮的行程时长。刻意短：开关是直接操作控件，超过约 200 ms 读起来是"卡"而不是"动画" |
+| `CGL_CFG_ICON_MAX_SCALE` | 8 | `cgl_icon` 对掩码施加的最大整数放大倍数。封的是**工作量**（每个置位比特填一个实心方块，即 `scale^2`），不是 RAM；超范围的值被拒绝并计数，而不是被钳制 |
+| `CGL_CFG_LIST_BAR_W` | 3 | `cgl_list` 滚动条的粗细，预留在 frame 右边缘**以内**。它是排版数字而不是装饰：显示时行会按它内缩，而一个窄到放不下"滚动条 + 一个字形"的列表会隐藏滚动条，而不是让文字压在它下面 |
 
 **时间**
 
@@ -1166,8 +1200,12 @@ void cgl_widget_invalidate_rect(cgl_rect_t r);            /* 上报任意矩形 
 | `cgl_widget_alpha_dropped()` | "设置了 alpha 但未能生效"的累计次数（无暂存区 / 嵌套层用尽）。**单位是"每条带 × 每次遍历"**：控件树每条带重绘一次，因此横跨 10 条带的控件一次增加 10 而不是 1。它回答的是"alpha 是否被丢弃"，不是"有多少个控件被丢弃" |
 | `cgl_widget_children_dropped()` | `cgl_widget_add_child()` 因父控件子数已达 `CGL_CFG_WIDGET_MAX_CHILDREN` 而被拒绝的次数 |
 | `cgl_bar_range_rejected()` / `cgl_arc_range_rejected()` | 因 `vmax <= vmin` 被拒绝的范围设置次数 |
+| `cgl_button_clicks()` | 所有按钮累计触发的点击次数（"我的按钮到底有没有响应"变成一个主机测试可以读取的数字） |
+| `cgl_gradient_stops_dropped()` | `cgl_gradient_add_stop()` 被拒绝的次数（表满，或位置倒退） |
+| `cgl_layout_overflow()` | 布局调用把控件放到给定 box 之外的**条目**数 |
+| `cgl_layout_rejected()` | 被整体拒绝的布局**调用**数（退化网格，或条目数多于格子数） |
 
-正常配置下三者都应当是 0。
+正常配置下这些计数器都应当是 0。
 
 ### 9.6 编写自己的控件
 
@@ -1483,7 +1521,7 @@ typedef struct { int16_t r_base, r_tip; uint8_t w_base, w_tip; cgl_color_t color
 
 ### 10.6 其它控件模块
 
-`cgl_panel`、`cgl_label`、`cgl_bar`、`cgl_arc`、`cgl_watch` 都遵循同一条模式：以 `cgl_widget_t` 为首成员的结构体 + 一张用指定初始化器写的虚表 + 只在像素真的变化时才标记损坏的 setter。新增控件时以 `cgl_panel.c`（最简）与 `cgl_bar.c`（带补间、可配置几何、自带失败计数器）为参考。
+`cgl_panel`、`cgl_label`、`cgl_bar`、`cgl_button`、`cgl_slider`、`cgl_toggle`、`cgl_icon`、`cgl_list`（第 27 章）、`cgl_shadow`（第 23.4 节）、`cgl_arc`、`cgl_watch` 都遵循同一条模式：以 `cgl_widget_t` 为首成员的结构体 + 一张用指定初始化器写的虚表 + 只在像素真的变化时才标记损坏的 setter。新增控件时以 `cgl_panel.c`（最简）与 `cgl_bar.c`（带补间、可配置几何、自带失败计数器）为参考；当控件需要接收输入时再看 `cgl_button.c`（第 21.3 节），两扇输入门和"只消费自己真的处理了的事件"这条规则写在那里。
 
 ---
 
@@ -2032,7 +2070,7 @@ cgl_ext_basis.h      两者共用的 Q12.4 约定与强制内联宏
 
 依赖是**单向**的：`cgl_iso2d.h` 里没有 `cgl_phys2d` 的任何类型、标志或宏，它排序的是**位置**（通过 `cgl_iso2d_src_t` 中的一个访问器）。桥是两层唯一汇合的地方，因此也是唯一允许同时包含两者的文件。
 
-模块包含三个效果，每个都按同样方式上下分离（引擎在下，绘制器在上）：
+模块包含下列效果，每个都按同样方式上下分离（引擎在下，绘制器在上）：
 
 | 效果 | 引擎（框架无关） | 绘制器（认识画布） |
 |---|---|---|
@@ -2040,6 +2078,7 @@ cgl_ext_basis.h      两者共用的 Q12.4 约定与强制内联宏
 | 粒子云（子弹时间） | `cgl_particles.[ch]`、`cgl_particles_tables.[ch]`、`cgl_particles_config.h` | `cgl_particles_view.[ch]` |
 | 碎裂场景 | `cgl_debris.[ch]`、`cgl_debris_config.h` | `cgl_debris_view.[ch]` |
 | 重力球 | `cgl_bounce.[ch]`、`cgl_bounce_config.h` | `cgl_bounce_view.[ch]`（含独立小球控件） |
+| 可编程粒子发射器 | `cgl_emitter.[ch]`、`cgl_emitter_config.h` | `cgl_emitter_view.[ch]` |
 
 **引擎**只包含 `<stdint.h>` / `<stdbool.h>` / `<stddef.h>`；**绘制器**是唯一包含 `<cytgl/cgl_canvas.h>` 的文件。这条单向规则也写在构建脚本里：绘制器源文件只在框架目标存在于构建图中时才被加入。
 
@@ -2095,9 +2134,21 @@ typedef struct {
     uint16_t count;           /* 已加入的刚体数（0..容量）      */
     uint16_t active;          /* 仍在仿真域内的刚体数           */
     uint16_t active_dynamic;  /* 其中非运动学的刚体数           */
-    uint32_t step;            /* 已仿真的步数                  */
+    uint32_t step;            /* 真正跑过的仿真子步数（深度排序的戳记） */
+#if CGL_PHYS2D_MAX_SPRINGS > 0
+    cgl_phys2d_spring_t spring[CGL_PHYS2D_MAX_SPRINGS];  /* 约束池 */
+    uint16_t spring_count;    /* 存活的约束槽数 */
+#endif
+#if CGL_PHYS2D_MAX_CAPSULES > 0
+    cgl_phys2d_capsule_t capsule[CGL_PHYS2D_MAX_CAPSULES]; /* 障碍池 */
+    uint16_t capsule_count;   /* 存活的障碍槽数 */
+#endif
+    uint16_t time_scale;      /* Q8：0 = 冻结，CGL_PHYS2D_TIME_ONE = 实时（第 25 章） */
+    uint16_t time_accum;      /* Q8 子步余数，恒小于 CGL_PHYS2D_TIME_ONE */
 } cgl_phys2d_t;
 ```
+
+其中有两个成员在进入它们那一章之前就值得说明：`step` 计的是**真正跑过的子步**（而不是调用次数），因为 `cgl_iso2d` 把它当作"位置集合的身份"，所以时间缩放为 0 的世界必须不触发重新排序；而两个可选池在 `CGL_PHYS2D_MAX_SPRINGS` / `CGL_PHYS2D_MAX_CAPSULES` 非零之前**根本不存在**（两者默认都是 0），因为参考应用的世界位于一个 union 分支里，链接器要找的是那个分支的总大小——见 25.6 与 26.5。
 
 数组是**公开成员**（不是不透明类型），示例与测试直接索引 `world.body[i]`。
 
@@ -2112,17 +2163,66 @@ typedef struct {
 #define CGL_PHYS2D_STORAGE_BYTES(cap) /* 池 + next + cell_head 的字节数 */
 ```
 
+距离约束是**一对**刚体的事，所以它刻意既不是刚体标志、也不是刚体记录的一部分：世界已经有了一对刚体所需要的两样东西（带稳定索引的池，以及一个知道"什么是运动学刚体"的位置修正），缺的只是"对的清单"。
+
+```c
+#define CGL_PHYS2D_SPRING_RIGID 0x01u   /* 用位置求解满足长度，而不是施加力 */
+
+typedef struct {
+    int16_t a, b;      /* 刚体索引；a < 0 表示空槽            */
+    int16_t rest;      /* 静止长度，Q12.4（>= 0）             */
+    uint16_t k_q8;     /* 软弹簧刚度，Q8/步：256 = 1.0，0 = 惰性 */
+    uint8_t damp_q8;   /* 软弹簧阻尼，Q8：每步去掉的相对法向速度比例。
+                          0 = 永远振铃，255 = 一步内基本静止 */
+    uint8_t flags;     /* CGL_PHYS2D_SPRING_RIGID */
+} cgl_phys2d_spring_t;                                                     /* 10 字节 */
+```
+
+| API | 语义 |
+|---|---|
+| `int cgl_phys2d_spring_add(cgl_phys2d_t *w, const cgl_phys2d_spring_t *s)` | 加入一条约束，返回槽号；请求被**拒绝**时返回 **-1**（池满、本构建没有池、`a == b`、`rest < 0`、索引超出 `w->count`）。拒绝会被**计数** |
+| `bool cgl_phys2d_spring_set(w, i, s)` / `bool cgl_phys2d_spring_remove(w, i)` | 原地改写一个槽（同样校验）/ 释放一个槽。释放空槽返回 `false`，且**不算**拒绝 |
+| `uint16_t cgl_phys2d_spring_count(w)` / `const cgl_phys2d_spring_t *cgl_phys2d_spring_at(w, i)` | 存活的槽数 / 读一个槽（空槽或越界返回 `NULL`） |
+| `uint32_t cgl_phys2d_spring_rejected(void)` | 累计被拒绝的 `_add()` / `_set()` 次数；正常为 0 |
+| `void cgl_phys2d_set_time_scale(w, q8)` | 0 = 冻结，`CGL_PHYS2D_TIME_ONE`（256）= 实时。超过 256 会被钳制**并计数**（`cgl_phys2d_time_clamped()`） |
+| `uint16_t cgl_phys2d_time_scale(w)` / `cgl_phys2d_time_accum(w)` | 当前缩放 / 子步余数（恒小于 256）。用于诊断 |
+| `uint8_t cgl_phys2d_advance(w)` | 推进**一帧**被缩放的时间：喂累加器并跑 0 或 1 个子步，返回真正跑了几个。缩放为 256 时它就是 `step()` 加两次加法，测试逐字节钉住了这一点 |
+
+上面每一个约束函数在**所有**构建里都会编译进去，包括默认那个根本没有池的构建；在那个构建里它们拒绝并计数，而不是链接失败——所以打开这个开关是改一个值，而不是改调用点。
+
+**胶囊**是"带半径的线段"——一条粗线扫过的形状，也是这个世界对"胶囊刚体"的回答，但它本身不是刚体：它按构造就是静态的，不进粗筛网格，它的 pass 是一个带精确 AABB 剔除的刚体循环（推理在第 26 章，这里只说 API 的形状）。槽位 `r < 0` 表示空闲，和弹簧的 `a < 0` 完全对应。
+
+```c
+typedef struct {
+    int16_t x0, y0;    /* 线段端点 P0，Q12.4                                     */
+    int16_t x1, y1;    /* 线段端点 P1，Q12.4；P1 == P0 就是半径 r 的圆           */
+    int16_t r;         /* 胶囊半径，Q12.4；**为负表示空闲槽**                    */
+} cgl_phys2d_capsule_t;                                                    /* 10 字节 */
+
+#define CGL_PHYS2D_CAPSULE_LIMIT_Q4 ((int16_t)(1 << 14))  /* 端点：±1024 px */
+#define CGL_PHYS2D_CAPSULE_MAX_R_Q4 ((int16_t)(1 << 12))  /* 半径：≤ 256 px */
+```
+
+| API | 语义 |
+|---|---|
+| `int cgl_phys2d_capsule_add(cgl_phys2d_t *w, const cgl_phys2d_capsule_t *c)` | 加入一个障碍，返回槽号；被拒绝时返回 **-1**（池满、本构建没有池、`r < 0`、`r > CGL_PHYS2D_CAPSULE_MAX_R_Q4`、端点超出 `CGL_PHYS2D_CAPSULE_LIMIT_Q4`）。拒绝会被**计数**。与弹簧不同，它不引用任何刚体，所以可以在刚体之前、之后或完全没有刚体时加入 |
+| `bool cgl_phys2d_capsule_set(w, i, c)` / `bool cgl_phys2d_capsule_remove(w, i)` | 原地改写一个槽（同样校验）/ 释放一个槽。释放空槽返回 `false`，且**不算**拒绝 |
+| `uint16_t cgl_phys2d_capsule_count(w)` / `const cgl_phys2d_capsule_t *cgl_phys2d_capsule_at(w, i)` | 存活的障碍数 / 读一个槽（空槽或越界返回 `NULL`） |
+| `uint32_t cgl_phys2d_capsule_rejected(void)` | 累计被拒绝的 `_add()` / `_set()` 次数；正常为 0 |
+
+表里的两个边界是拒绝而不是钳制，理由与模块其他地方一样：窄相位要对坐标差与半径和求平方，而处在 `int16_t` 边缘的胶囊会让接触测试所用的 `int32` 乘积溢出。世界实际只会看面板周围 ±40 px，所以拒绝之外的部分本就一无所失。
+
 | API | 语义 |
 |---|---|
 | `uint16_t cgl_phys2d_capacity(const cgl_phys2d_t *w)` | 池容量。运行时模式下返回 `capacity`，否则返回编译期的 `CGL_PHYS2D_MAX_BODIES`。它是函数而不是成员：在嵌入式形态下成员会变成一个常驻 RAM 的常量，而 `sizeof(cgl_phys2d_t)` 是模块公布的资源成本的一部分 |
 | `void cgl_phys2d_storage(cgl_phys2d_storage_t *st, body, next, cell_head, cap)` | 【仅用户存储模式】把调用者声明的存储打包成描述符 |
 | `bool cgl_phys2d_init_storage(cgl_phys2d_t *w, const cgl_phys2d_storage_t *st)` | 【仅用户存储模式】该模式下获得可用世界的唯一途径。空数组、零容量或超出 `int16_t` 索引范围时返回 false，并把世界留在**不可用**状态（随后的 `step()` 什么也不做） |
-| `void cgl_phys2d_reset(cgl_phys2d_t *w)` | 清空世界（保留存储）。**只把 `count` 归零**：不释放任何东西，也不通知任何人"你的索引现在属于别人了"，同时把 `step` 归零 |
+| `void cgl_phys2d_reset(cgl_phys2d_t *w)` | 清空世界（保留存储）：把 `count`、`step`、两个可选池与时间累加器都归零，并把**时间缩放设回实时**（世界没有独立的初始化函数，而 `0` 已经表示"冻结"，所以放着不管会让一个零初始化的世界静静地不动）。对刚体它**只把 `count` 归零**：不释放任何东西，也不通知任何人"你的索引现在属于别人了" |
 | `int cgl_phys2d_add(cgl_phys2d_t *w, x, y, vx, vy, r, flags)` | 加入一个刚体，返回其索引；池满时返回 **-1** |
-| `void cgl_phys2d_step(cgl_phys2d_t *w)` | 积分一步并求解全部接触。它**恰好是一步**；何时发生完全由调用者决定。`step` 每步自增 |
+| `void cgl_phys2d_step(cgl_phys2d_t *w)` | 积分一步，求解全部接触，然后是刚性连杆，最后是障碍。它**恰好是一步**，且**忽略时间缩放**；何时发生完全由调用者决定。它计的是"真的动了"，不是"谁叫了它"（第 25 章） |
 | `int16_t cgl_phys2d_to_px(int16_t q)` | 定点转像素（**截断**） |
 
-编译期一致性闸门（都在 `cgl_phys2d.h` 末尾，用 `_Static_assert`）：网格单元 1..256 像素、池容量 1..32767、世界边界不超 32767、网格 W/H 为正，以及**参考几何的锚点**——`CGL_PHYS2D_CELL_Q4 == 8 * ONE`、`WORLD_W == 400 * ONE`、`WORLD_H == 256 * ONE`、`GRID_W == 50`、`GRID_H == 32`。理由是物理调参（5 邻域粗筛扫描、`cgl_phys2d__resolve()` 中"只有邻居会被提交"这一假设）是在 400×256 世界、50×32 网格上测出来的；一个悄悄改掉网格的宏**不会响亮地失败**，而是让碰撞停止发生，唯一症状是"球直接穿过点阵"。有意改世界尺寸时，必须同时重新推导这些闸门。
+编译期一致性闸门（都在 `cgl_phys2d.h` 末尾，用 `_Static_assert`）：网格单元 1..256 像素、池容量 1..32767、世界边界不超 32767、网格 W/H 为正、约束池与胶囊池 0..32767（槽索引是 `int16_t`）、胶囊恰好是 10 字节（这是公布的成本），以及**参考几何的锚点**——`CGL_PHYS2D_CELL_Q4 == 8 * ONE`、`WORLD_W == 400 * ONE`、`WORLD_H == 256 * ONE`、`GRID_W == 50`、`GRID_H == 32`。理由是物理调参（5 邻域粗筛扫描、`cgl_phys2d__resolve()` 中"只有邻居会被提交"这一假设）是在 400×256 世界、50×32 网格上测出来的；一个悄悄改掉网格的宏**不会响亮地失败**，而是让碰撞停止发生，唯一症状是"球直接穿过点阵"。有意改世界尺寸时，必须同时重新推导这些闸门。（胶囊不需要重新推导其中任何一条——第 26 章。）
 
 ### 15.4 `cgl_iso2d`：投影与深度排序
 
@@ -2485,11 +2585,11 @@ cmake -B build src/ext && cmake --build build      # -> libcytgl_ext.a
 cc -std=c11 -O2 -Iinclude my_app.c src/ext/cgl_phys2d.c src/ext/cgl_iso2d.c -o my_app
 ```
 
-**方式 B 的构建只包含框架无关的一半**（物理对、粒子引擎、碎裂场景、重力球与生成的表）。绘制器（`cgl_particles_view.c`、`cgl_debris_view.c`、`cgl_bounce_view.c`）包含 `<cytgl/cgl_canvas.h>`，因此只在框架目标存在于构建图中时才被加入目标——独立构建若试图编译它们会失败，这是承诺被遵守而不是限制。
+**方式 B 的构建只包含框架无关的一半**（物理对、粒子引擎、发射器、碎裂场景、重力球与生成的表）。绘制器（`cgl_particles_view.c`、`cgl_emitter_view.c`、`cgl_debris_view.c`、`cgl_bounce_view.c`）包含 `<cytgl/cgl_canvas.h>`，因此只在框架目标存在于构建图中时才被加入目标——独立构建若试图编译它们会失败，这是承诺被遵守而不是限制。
 
 `src/ext/CMakeLists.txt` 发布一个包含根（仓库的 `include/`），因此 `<ext/...>` 与 `<cytgl/...>` 在同一个 `-I` 下并列。安装规则把 `libcytgl_ext.a` 放进 `lib/`，把模块头文件放进 `<前缀>/include/ext/`（刻意**不在** `include/cytgl/` 内）。核心不生成 `find_package` 配置，模块同样不生成：通过 `add_subdirectory()` / `FetchContent()` 以 `cytgl::ext` 使用。
 
-**关闭某个效果**（`CGL_CFG_PARTICLES` / `CGL_CFG_DEBRIS` / `CGL_CFG_BOUNCE`，默认均为 1）
+**关闭某个效果**（`CGL_CFG_PARTICLES` / `CGL_CFG_EMITTER` / `CGL_CFG_DEBRIS` / `CGL_CFG_BOUNCE`，默认均为 1）
 
 不链接它们是不付代价的常规方式，且不需要宏：`libcytgl.a` 从不列出该模块，不引用它的构建在 Flash 与 RAM 上都是 0 字节。宏针对的是一个特定场景——**按目录收集源文件**的构建（本仓库的固件构建就是这样）无论有没有人调用都会编译 `src/ext/` 下的每个 `.c`：
 
@@ -2497,11 +2597,12 @@ cc -std=c11 -O2 -Iinclude my_app.c src/ext/cgl_phys2d.c src/ext/cgl_iso2d.c -o m
 cc -DCGL_CFG_PARTICLES=0 ... src/ext/cgl_particles.c src/ext/cgl_particles_view.c   # 两个都变成空
 cc -DCGL_CFG_DEBRIS=0    ... src/ext/cgl_debris.c    src/ext/cgl_debris_view.c      # 同上
 cc -DCGL_CFG_BOUNCE=0    ... src/ext/cgl_bounce.c    src/ext/cgl_bounce_view.c      # 同上
+cc -DCGL_CFG_EMITTER=0   ... src/ext/cgl_emitter.c   src/ext/cgl_emitter_view.c     # 同上
 ```
 
 要让 **RAM** 真的回来，应用侧必须配合：页面作为静态成员声明的存储，在引擎被编译掉之后依然存在。用 `CGL_PARTICLES_STORAGE_BYTES(n)` 给粒子池定量（或降低 `CGL_PARTICLES_MAX`），不想要某个页面就把它也从构建里去掉。
 
-**这些宏是构建级的**：一个编译单元看到 0、另一个看到 1 的两个编译单元不能共享同一个 `cgl_particles_t`。把它们放进构建系统，而不是某个文件内部的局部定义。`CGL_PHYS2D_USER_STORAGE` 更是如此——它**改变 `cgl_phys2d_t` 的内存布局**，同一个二进制里混用两种布局是未定义行为。
+**这些宏是构建级的**：一个编译单元看到 0、另一个看到 1 的两个编译单元不能共享同一个 `cgl_particles_t`。把它们放进构建系统，而不是某个文件内部的局部定义。`CGL_PHYS2D_USER_STORAGE`、`CGL_PHYS2D_MAX_SPRINGS` 与 `CGL_PHYS2D_MAX_CAPSULES` 更是如此——三者都会**改变 `cgl_phys2d_t` 的内存布局**，同一个二进制里混用两种布局是未定义行为。两个池与那些效果开关有一点不同，值得记住：`0` 是它们的**默认值**，而且只有在这个取值下世界才完全不付代价（第 25.6 节与第 26.5 节）。
 
 ### 15.9 契约、保证与限制
 
@@ -2661,10 +2762,13 @@ static uint16_t demo_project(demo_t *d, int16_t *sx_out, int16_t *sy_out, uint16
 
 ### 16.1 新增一个控件
 
-参考实现有两个，回答两个不同的问题：
+参考实现有三个，回答三个不同的问题：
 
 - **应用自己的控件**：只需满足 9.6 节的七条规则，完全不碰框架。最小的完整示例是 `cgl_panel.c`（约 30 行）与 `cgl_label.c`。
 - **框架自己的控件**：`src/core/cgl_bar.c` 是范例——它需要 `cgl_anim`、可配置几何与自己的失败计数器，并且必须自带逐像素规格测试。`src/core/cgl_arc.c` 展示了更复杂的情形（自带光栅器 + 颜色表 + 仪表）。
+- **要接收输入的控件**：`src/core/cgl_button.c`（21.3 节）是范例——两扇输入门（触摸按 frame 命中测试、含子树 offset；按键只在 focused 时响应）、"只在自己真的处理了的时候才消费事件"这条规则、"释放才动作"因此滑出即取消，以及用**推导**出来的禁用态而不是再加两个颜色字段。`src/core/cgl_slider.c` 在此之上加了拖拽，`src/core/cgl_toggle.c` 加了补间。
+
+动手写新控件之前先看 22.4 节：滑条、开关和手势识别器都已经存在，而"开/关"与"两个限值之间的一个值"覆盖了新控件大多数时候真正的用途。
 
 ### 16.2 把一个"东西"整体做成半透明
 
@@ -2794,6 +2898,20 @@ Flash 与静态数据是 `arm-none-eabi-gcc` 14.3 的实测值；栈预留取自
 
 语言标准为 C11 且关闭编译器扩展（`CMAKE_C_EXTENSIONS OFF`）；未指定构建类型时默认 `Release`；库目标 `cytgl`（别名 `cytgl::cytgl`），公开的唯一使用要求是包含目录 `include/`；GCC/Clang 下启用 `-Wall -Wextra -Wpedantic -Wshadow -Wcast-align -Wstrict-prototypes -Wmissing-prototypes -Wundef -Wno-sign-conversion`，MSVC 下为 `/W4`。安装规则把 `libcytgl.a` 放进 `lib/`、`include/cytgl/` 放进 `include/`；不生成 `find_package` 配置，消费方式是 `add_subdirectory()` / `FetchContent()`。
 
+`CMakePresets.json`（需要 CMake 3.21+）把"人们真正会用这个仓库做的四件事"命名下来，这样它们不必再被记成一组 `-D` 开关。预设只是上面那些 `CYTGL_*` 选项的组合——并不存在第二套构建系统——每个预设写进自己的 `build/<preset>/` 目录：
+
+| 预设 | 配置 | 用途 |
+|---|---|---|
+| `minimal` | 全部 `OFF` | 只有 `libcytgl.a`；用来量 Flash 占用就是这一个 |
+| `with-physics` | `CYTGL_BUILD_EXT=ON` | 核心 + 可选 2.5D 模块（`cytgl::ext`） |
+| `with-all-ext` | 全部 `ON` | 所有可选件，含示例目标（它们是 `EXCLUDE_FROM_ALL`，因此配置阶段不需要 ARM 工具链） |
+| `host-test` | `CYTGL_BUILD_TESTS=ON`、`CYTGL_BUILD_EXT=ON` | PC 回归套件——改了光栅化相关代码之后提交前该跑的就是它 |
+
+```bash
+cmake --list-presets
+cmake --preset host-test && cmake --build --preset host-test && ctest --preset host-test
+```
+
 ### 18.2 命令
 
 ```bash
@@ -2829,9 +2947,20 @@ MSVC 为多配置生成器，需要传 `--config Release` 与 `ctest -C Release`
 | 测试 | 验证内容 |
 |---|---|
 | `alpha_test` | 组不透明度的逐像素规格：重叠处不双重混合、跨 10 条带正确、还原后逐位一致、超出 `CGL_CFG_ALPHA_LEVELS` 的嵌套被计数 |
-| `page_test` | 页面 + 时钟 + 补间 + 子树平移：定步执行、卡顿后不追补、按类型与按页面的转场表、Genie 变形几何（`p = 0` 恒等、逐行步长不超过 1、漏斗无空洞） |
+| `page_test` | 页面 + 时钟 + 补间 + 子树平移：定步执行、卡顿后不追补、按类型与按页面的转场表、Genie 变形几何（`p = 0` 恒等、逐行步长不超过 1、漏斗无空洞），以及第 28 章新增的**组合描述符**（描述符的运动 + 淡出 + 曲线 + 时长都生效、页面自己的声明仍然优先、越界的乱数据是被降级而不是被照做、`CGL_TRANS_FADE` 就是"没有运动的那个通道"）与**中途反向**（PUSH 期间的 BACK 会把补间重新瞄准并**撤销**这次导航：翻转瞬间几何连续、栈与生命周期都回到原样、`transitions` 不动而 `reversals` 动、POP 期间的 BACK 仍被拒绝、无关请求仍走"先跑完再提交"的老路） |
 | `widget_test` | 截图无法裁决的规则：`CGL_CFG_WIDGET_MAX_CHILDREN` 被强制执行并计数、默认标志恰为 `VISIBLE\|CLIP`、命中测试遵守 `CGL_WF_CLIP`、变形子树不被命中 |
 | `bar_test` | 条形控件逐像素：值到填充的映射、四舍五入、自清除绘制、边框与分段、损坏纪律、补间。写出 `build/bar_test.ppm` / `.bmp` |
+| `gradient_test` | 颜色渐变：两端**精确**、走位单调（单调性断言在 4×4 块均值上——那是眼睛积分的尺度，也是有序抖动工作的尺度；逐像素只允许沉 1 级）、无除法的两色标路径与带除法的多色标路径一致到文档承诺的 1 个 LSB 以内、行指针快路径与逐像素 warp 路径都严格尊重 pan 与 clip、径向渐变真的是圆、退化宽度/半径不除以零、以及抖动的四条承诺——平色填充逐位不变、最长同色行不超过 4（关掉抖动时反过来断言色带确实回来了）、4×4 块均值回到精确颜色、以及垂直渐变的**行均值**不带任何随相位变化的锯齿（唯一躲得过所有逐像素与块断言的那一类缺陷；换成 Bayer 表在那里实测 72/256 级，本表 6）。写出 `build/gradient_test.ppm` / `.bmp` |
+| `layout_test` | 一次性布局引擎：gap 算在条目之间而不算在最后一项之后、六种对齐组合、等分的行末齐平且槽位相差不超过 1 像素、网格与跨行列、溢出与拒绝被**计数**而不是被吸收。写出 `build/layout_test.ppm` / `.bmp` |
+| `button_test` | 按钮：含圆角的整 frame 自清除、按下/释放是"状态"而不是"一帧"、"按下期间释放才产生点击"（滑出后松手不点击）、按键只到达获得焦点的按钮、禁用按钮忽略一切、setter 只在像素真的会变时才标记损坏。写出 `build/button_test.ppm` / `.bmp` |
+| `slider_test` | 可拖拽滑条：值→像素→值的往返（画出滑柄、点它被画到的那个像素、拿回同一个值）、两端精确且两端都钳制、"`on_change` 响应用户而不是响应调用者自己的写入"、圆头描边不越出 frame、自清除，以及纵向/反向/禁用是同一个控件而不是三种特例。写出 `build/slider_test.ppm` / `.bmp` |
+| `toggle_test` | 带动画开关：状态立刻翻转而像素随后跟上、同一个补间同时驱动旋钮与轨道、吸附与动画终点是同一批像素、"释放才动作且只在内部"、按键需要焦点、自清除含胶囊外的四个角。写出 `build/toggle_test.ppm` / `.bmp` |
+| `icon_test` | 1 位图标，先查比特序：一张不对称的"L"掩码若被镜像或转置地读，会点亮 frame 的另一个角，所以逐像素断言哪些是墨、哪些不是；还有每行字节步长（12 px 宽的掩码跨两个字节）、自清除、三种缩放下墨量**恰好**为 `置位数 * scale^2`、三种对齐的精确边缘、比 frame 还宽的字形被钳到左边缘（且裁掉的部分不留痕）、禁用色恰好等于 `cgl_color_lerp_q8(fg, bg, 96)`、拒绝被计数、无副作用的 setter 不标记损坏，以及公开光栅器遵守 4x4 裁剪窗口。写出 `build/icon_test.ppm` / `.bmp` |
+| `list_test` | 滚动列表——一个手势两个意思：视图算术精确且被钳制（`ceil` 的可见行数、`count - visible` 的滚动范围）、`cgl_list_select()` 只滚动**刚好**让该行可见的量、游标跟着手指**按下**走而回调在**抬起**时触发且只在行程不足半行时触发、抬到列表外就取消、33 px 的拖动正好走两行且不选中任何东西、拖过端部会钳制并随手指回来而恢复、任何按键事件都不被消费、`cgl_list_select()` 从不触发 `on_select` 而 `cgl_list_activate()` 总是触发、未聚焦游标与禁用配色恰好是框架自己的混合值、更短的条目集是把游标钳制而不是重置，而 NULL 数组被拒绝并计数、行的图标落在行的内缩位、滚动条滑块的几何在两端都精确。写出 `build/list_test.ppm` / `.bmp` |
+| `showcase_test` | 四个演示页，在 `APP_FX_SHOWCASE=1` 下构建——整个套件里唯一打开这个开关的目标。它们由标准的"一个形状一次调用"契约创建；gallery 页的**按键模型**在这一轮被实测改写：按钮真的拿到了焦点（没有它，轻触落进控件树之后没有任何控件接它），而同一个轻触既把游标推进一行、又通过**框架自己的按键路径**（`cgl_widget_dispatch_event`）按下那个聚焦按钮——于是 `on_click` 真的跑了，两次轻触 = 开关开又关；repeat 与 600 ms 之后的释放都不动游标（它们到不了这一页），六次轻触绕列表一圈。整棵树真的画得出来（没有一个哨兵像素存活，强调色选中板与文字墨都在）；showcase 子菜单用它声明的**组合**转场打开一个演示（一次导航里同时 `SLIDE_LEFT` **与** `FADE_THROUGH`），而中途的 BACK 会把它反向，`transitions` 不动而 `reversals` 变成 1；并且**三个演示页都要用这一个按键走到**：反复"轻触打开 -> 返回"，游标靠 `on_resume` 逐次前移，依次打开 gallery、fx、rigid——这是"被压入的页面收不到 repeat"那条硬件事实的另一半；rigid 页的**胶囊围栏关得住**（600 步、十个刚体、一个都没跑掉），刚性连杆的长度在随后 600 步里从不漂移（断言的 Q24.8 平方半径误差上界）、刚发射的单摆扫过 56 px、三次按键到达时间缩放 0 而随后 200 步**连一个刚体一个单位都没动**、没有任何缩放被钳制；粒子页的**脚本手指**真的产出了 TAP、它真的走到了 `cgl_emitter_emit()`，且池从未溢出、没有描述符被拒 |
+| `perf_probe` | **不是断言，是一台仪器**（`NOTEST`，不注册进 CTest）：用真实导航器把页面压进去，面板驱动只**数**像素不拷贝，于是每帧推出去的像素数就是总线的代价 `px × 16 / f_spi`（与宿主无关）；每个画笔再走一遍呈现器自己的循环（每个带一条 320×4 画布、裁到该带），于是"径向渐变 vs 线性渐变"能在**同一个矩形**上比；`CGL_WF_VISIBLE` 一次藏一棵子树再重测，于是"这一帧的 CPU 是谁花的"有答案。它印出三张表：页面（转场 + 稳态）、画笔、以及在 POP 默认的**吸入**（warp）转场下的同一批画笔——第 28.6 节的每个数字都出自这里。`showcase_test` 旁边那三个演示页只在它里面开 `APP_FX_SHOWCASE=1`。|
+| `blur_test` | 软边与带内模糊，全部靠测量而不是看：羽化矩形与同尺寸的硬矩形**一样重**（以整行求和为度量，容差就是屏幕自身的颜色截断误差）、斜坡关于图形边界对称（半像素那个坑）、软圆盘的墨量是 `pi r^2` 且保持为圆、盒式模糊让常量场和自己的矩形**精确**不变、**不凭空造出通道**（红蓝棋盘必须保持绿通道为零——打包 RGB565 求平均就是在这里被抓到的）、带限制用整屏画布做对照实测（只在水平方向变化的细节差 0，只在垂直方向差 19/63，二维细节差 10），以及阴影控件在一条**只含光晕**的带里仍然被绘制。写出 `build/blur_test.ppm` / `.bmp` |
+| `touch_test` | 手势识别器：slop 边界两侧的点按与拖拽、"滑动需要速度而不只是距离"（同样位移分别用 150 ms 与 2 s 完成）、四个方向、`LONG_PRESS` 在手指按住期间到达且只到达一次、从不调用 `tick()` 时的降级、32 位毫秒回绕、单指隔离、"按键不会被手势识别器消费"，以及导航辅助函数真的发出了导航请求 |
 | `arc_test` | 径向图元与抗锯齿：全部 65536 个角度对比 libm、`isqrt` 对比 `sqrt`、圆/线/弧几何、条带一致性与 pan。写出 `build/arc_test.ppm` / `.bmp` |
 | `watch_test` | `cgl_arc` 与 `cgl_watch` **作为模块**使用：默认配置就是一只可用的表、日历进位、角度约定、烘焙表与出货烘焙器一致、"增量损坏的一帧 == 全量重绘" |
 | `logo_test` | 20 秒（1250 步）物理长跑：周期、点数、包围盒、无 `int16` 溢出、`z` 在范围内、重球把点撞飞 |
@@ -2844,12 +2973,18 @@ MSVC 为多配置生成器，需要传 `--config Release` 与 `ctest -C Release`
 | `clock_tick_frames` | 上述走法的同一组快照 |
 | `cgl_iso2d_test` | 投影公式；深度键必须是 `x+y` 而不是 `y`；200 个刚体的排序是真排列且单调；每步只排一次；三种相机风格都留在视口内 |
 | `ext_smoke_test` | 模块"作为模块"可用：只包含 `<ext/...>` 并链接 `cytgl_ext`；一步使刚体位移恰为速度×步数；同一步内重复排序被戳记短路 |
+| `emitter_test` | 可编程发射器，全部靠测量而不是看：速率**精确**（含分数速率——256/256 走 100 步恰好 100 个，64/256 走 16 步恰好 4 个）、寿命精确且其渐变参数在最后一个存活步恰好到 **255**、沿轴发射的光束其另一轴速度**精确为零**（8 位正弦表给不出这个）、湍流在两个轴上都关于零对称、阻尼永不反号、反弹**把粒子留在它来的那一侧**（地板刻意摆成入射瞬间最近的面是远侧——正是"按最近面反弹"会把火星向下弹出地板的那种情形）、触发器每粒子只报一次而 `IGNORE` 会持续上报、粘住的粒子不再被测试、红→蓝渐变在中点的**绿通道精确为 0**（按打包字插值会得到 32）、十三个非法描述符被拒绝且不改变在用描述符、两个同种子的发射器走 30 步后逐位相同、绘制器遵守带余量并跳过全透明粒子。写出 `build/emitter_test.ppm` / `.bmp` |
 | `cgl_bounce_test` | 重力球契约：`vy += g` 恰在积分**之前**、900 步内能量衰减、按身份自愈、非法场地得到惰性球、两个世界逐位独立 |
 | `user_storage_test` | 调用者存储形态：`CGL_PHYS2D_STORAGE_BYTES(n)` 与结构体逐字节一致、超容量时 `add()` 返回 -1、被拒绝的存储使世界惰性。该测试**不能**链接 `cytgl_ext`（宏改变结构体布局） |
+| `phys2d_time_test` | 世界自己的时钟，且在**默认**配置下：实时档的 `advance()` 与 `step()` 在 200 帧碰撞场景上逐字节相同；九种缩放下子步数恰为 `s*F/256` 且余数留在累加器里；缩放 200 的前五帧就是手写模式 `0,1,1,1,0`；冻结的世界与"从未步进过"逐字节相同且 `step` 戳记不动；位置严格跟随子步数；越界缩放被钳制并计数；重建后累加器为空且回到实时；在池被编译掉的构建里两个可选 API（约束与胶囊）都会拒绝并计数。链接 `cytgl_ext`，只包含 `<ext/...>` |
+| `phys2d_spring_test` | 距离约束，在它**自己的**配置下（`-DCGL_PHYS2D_MAX_SPRINGS=8`）：惰性（`k = 0`）约束与没有约束逐字节相同；锚点端与双体端给出**完全相同的距离序列**（并断言峰值速度低于速度上限，因为该等价性只在上限之下成立）；软弹簧单调地拉近、无阻尼时越过静止长度、有阻尼时落在静止长度上；已满足的刚性连杆是逐字节的 no-op；一次位置求解就把 56 px 连杆落到 24 px；40 px 连杆在 400 步里半径保持在 2 px 内并真的绕了一圈（是摆，不是轨道）；连杆在它被求解的那一步里胜过碰撞；被剔除或重合的另一端会被跳过而不是除以零；即使 `k = 4000` 速度上限也成立；`k = 256` 在 500 步里不增长；同一个约束的两个世界逐字节相同。自己持有模块源码的一份拷贝（池是编译期布局开关） |
+| `phys2d_capsule_test` | 静态胶囊（障碍），在它**自己的**配置下（`-DCGL_PHYS2D_MAX_CAPSULES=8`）：正对着线段中部冲过去的刚体恰好停在线外 `body.r + capsule.r` 处、法向速度**恰好为零**而切向速度**逐位不变**（无弹性且无摩擦，两者都是等式断言）；在墙上静置 200 步不会漂移一个单位；"最近特征"的三个分支靠**刚体最后停在哪里**分辨（靠近端点时沿线段轴向被推开、在中部时沿垂线、而恰好沿线段滑动的刚体速度完全不变）；`P1 == P0` 的胶囊与同半径的**运动学圆**在 60 步里**逐字节相同**（正是这条断言迫使墙体冲量按接触求解器自己的冲量式写，而不是用代数等价的那种写法）；没有任何刚体能碰到的胶囊让仿真**一个字节都不变**；运动学刚体直接穿墙；四段胶囊围成的封闭盒子把十二个刚体关住 600 步，且"**任何**一步结束时都没有刚体在墙里"是每步都查的；校验是拒绝加计数（半径为负、半径过大、端点越界、池满）。自己持有模块源码的一份拷贝（池是编译期布局开关） |
 | `ext_example` | 扩展模块的完整调用序列（9 个刚体、20 步、一次相机拟合、深度排序、绘制到 96×48 字符屏幕），并向 stdout 打印 ASCII 图 |
 | `render_test` | 真实场景的逐像素断言：投影后徽标仍可辨认、`COVER_UP` 的新旧页面区域、`GENIE_OUT/IN` 的漏斗轮廓、RESET/栈/暂停。写出 `frame00..frame25` 的 `.ppm` 与 `.bmp` |
 
 **警告不是失败**：只有编译或运行的非零退出码算 FAIL。运行完整套件时若未打开 `CYTGL_BUILD_EXT`，扩展模块的测试不会被注册（构建系统会打印明确的跳过提示）。
+
+**不在表中的一项**：`anim_frames`（见 18.6 节）由同一套件构建，但**刻意不注册到 CTest**。它是录制器而不是断言：跑一次就会为每个场景写出几百帧 PPM，那是动图的输入，不该出现在"通过/失败"式套件里。
 
 ### 18.4 快照与检查
 
@@ -2894,7 +3029,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/ppm_view.ps1 -Sample 3
 | `s_board.nav.warp.progress_q8` | 变形进度（0 = 原样，256 = 吸成一点） |
 | `s_board.nav.transitions` / `req_dropped` | 已完成转场数 / 被拒绝的导航请求数 |
 | 页面的 `steps` / `frames` / `paused` | 该页收到的逻辑步数 / 帧数 / 是否被覆盖 |
-| 各计数器的读取函数 | `cgl_screen_fps()`、`cgl_screen_dropped_events()`、`cgl_page_nav_depth/transitions/dropped()`、`cgl_widget_alpha_dropped()`、`cgl_widget_children_dropped()`、`cgl_bar_range_rejected()`、`cgl_arc_range_rejected()`、`cgl_bounce_bounces()`、`cgl_bounce_area_rejected()`、`cgl_debris_dot_count()`、`cgl_debris_active_dots()`、`cgl_particles_active()`、`cgl_particles_max_active()`、`cgl_particles_tick()`、`cgl_watch_frames()` |
+| 各计数器的读取函数 | `cgl_screen_fps()`、`cgl_screen_dropped_events()`、`cgl_page_nav_depth/transitions/dropped()`、`cgl_widget_alpha_dropped()`、`cgl_widget_children_dropped()`、`cgl_bar_range_rejected()`、`cgl_button_clicks()`、`cgl_gradient_stops_dropped()`、`cgl_layout_overflow()`、`cgl_layout_rejected()`、`cgl_arc_range_rejected()`、`cgl_bounce_bounces()`、`cgl_bounce_area_rejected()`、`cgl_debris_dot_count()`、`cgl_debris_active_dots()`、`cgl_particles_active()`、`cgl_particles_max_active()`、`cgl_particles_tick()`、`cgl_watch_frames()`、`cgl_emitter_rejected()`、`cgl_blur_rejected()`、`cgl_blur_band_clipped()`、`cgl_phys2d_spring_rejected()`、`cgl_phys2d_time_clamped()`、`cgl_phys2d_capsule_rejected()`、`cgl_icon_rejected()`、`cgl_list_rejected()`、`cgl_page_nav_reversals()` |
 
 ### 18.6 资源生成工具
 
@@ -2940,11 +3075,34 @@ cc -std=c11 -DCGL_CFG_WATCH_DIAL_LUT=0 -Iinclude tools/mkwatchlut.c \
 
 无参数，向 stdout 打印 `cgl_watch_face_lut_default[CGL_ARC_FACE_LUT_N]` 与 `cgl_watch_well_lut_default[CGL_ARC_RING_LUT_N]` 两个数组，粘贴覆盖 `src/core/cgl_watch_dial.c` 中的对应数组即可。`-DCGL_CFG_WATCH_DIAL_LUT=0` 是必需的（否则默认配置会指向正在生成的这两个数组）。它只是框架自身 `cgl_arc_surface_bake()` 的一层包装，`watch_test` 在运行时用同一个烘焙器逐项复核，因此"表与生成器漂移"不可能发生。
 
+**动图 GIF**（逐帧录制 → 一个 GIF）
+
+18.4 节的快照是那些"关键帧"：每个里程碑一张图并配一句说明；GIF 恰好相反——它要的是中间那些帧，而且要节奏均匀。`tests/anim_frames.c` 负责录制这些帧：它按固件节拍（`CGL_CFG_CLOCK_STEP_MS` = 16 ms）驱动同一套真实页面、跑在同一块模拟面板上，每帧写一个 PPM，并额外写一份 `scene.txt` 清单（帧数、每帧延时、章节标记）。
+
+```powershell
+tools/make_gifs.ps1                                    # 构建 + 录制 + 编码全部场景
+tools/make_gifs.ps1 -Scenes clock,bullet -Scale 2      # 只录两个场景，用 NEAREST 放大 2 倍
+tools/make_gifs.ps1 -Scenes trans -KeepFrames          # 编码后保留 PPM 帧
+
+build/host/anim_frames.exe bullet build/host/gifs/bullet      # 直接录一个场景
+python tools/ppm2gif.py build/host/gifs/bullet -o bullet.gif  # 一个帧目录 -> 一个 GIF
+```
+
+`anim_frames` 接收"场景名 + 输出目录"：`menu`（滑动选择条，由真实的 `CGL_EV_KEY_UP` 事件驱动）、`trans`（转场陈列：S_IN/S_OUT、GENIE_IN/OUT、COVER_UP）、`clock`（入场揭示与走动的秒针）、`flip`（翻页时钟：六张卡片同翻、逐秒翻一位、`:09→:10` 与短按整屏翻页）、`smash`（徽标被砸碎的一整轮）、`bullet`（子弹时间：撞击、冻结斜坡、环绕）、`overlay`（信息页作为半透明覆盖层）。它由测试套件构建，但**不注册到 CTest**：它是录制器，每个场景几百帧，不能让一次 `ctest` 变成几十 MB 的图片转储；`tools/make_gifs.ps1` 同样因此在编码后删除帧目录（`-KeepFrames` 可保留）。
+
+一个场景要么逐帧录制（`stride 1`），要么隔帧录制（`stride 2`，观感 30 fps）；两段素材之间的空档用"跑帧但不录制"跳过——于是一个帧目录拼出来的是若干段连续镜头加硬切，而不是变速拉伸，切点位置就写在清单的章节标记里。`tools/ppm2gif.py` 是唯一依赖第三方库（Pillow）的部分，也是唯一知道 GIF 存在的部分：延时默认取自 `scene.txt`（`--delay-cs` 可覆盖），调色板由抽样帧生成**全局共用**一张（逐帧调色板在两百帧的 GIF 上开销比像素本身还大），并依赖 Pillow 的帧间差分优化——这也意味着完全相同的连续帧会合并成一张更长延时的帧，而总播放时长不变。它可以指向任意帧目录，所以 `render_test` 的快照也能变成动画：
+
+```powershell
+python tools/ppm2gif.py build/host/build -o transitions.gif --pattern "frame*.ppm" --delay-cs 8
+```
+
+常用参数：`--colors`（默认 128）、`--dither none|fs|ordered`（默认 `none`；在表盘上实测平均通道误差为 0.45/255 对 0.59/255，而抖动要多花约 25% 体积，因此只有在大面积渐变出现明显色带时才需要开启）、`--scale`（整数 NEAREST 放大）、`--every`/`--start`/`--end`、`--loop`、`--list-chapters`。
+
 ### 18.7 构建系统陷阱
 
 1. **包含路径规则**：不要同时把 `src/core` 与 `include/` 加入全局包含路径（公共头与私有头同名）。框架源码以纯文件名包含自己的头文件，因此只需 `include/` 一个根，它同时服务 `<cytgl/...>` 与 `<ext/...>`。也不要单独加 `-I include/ext` 或 `-I include/cytgl`。
 2. **按目录收集源文件是非递归的，移动文件会静默失败**。以目录列表驱动的构建（IDE 工程文件、固件构建脚本）中，一个 `.c` 若移出已列出的目录，构建**完全没有错误**，只是链接不再看到它。必须一起修改的入口有：顶层 `CMakeLists.txt`、IDE 工程文件的源路径与包含路径、固件构建脚本、`tests/CMakeLists.txt`、徽标生成工具。头文件同理（模块源码通过 `<ext/...>` 依赖 `include/ext/`）。**检测手段是逐字节的 `size` 对比，而不是"构建成功"**。
-3. **必须跨编译单元一致的宏**：`CGL_CFG_PARTICLES` / `CGL_CFG_DEBRIS` / `CGL_CFG_BOUNCE`、`CGL_PHYS2D_USER_STORAGE`（改变结构体布局）、`CGL_CFG_ALPHA*`、`CGL_CFG_SCREEN_W/H`。把它们放进构建系统，而不是某个文件里的局部定义。
+3. **必须跨编译单元一致的宏**：`CGL_CFG_PARTICLES` / `CGL_CFG_EMITTER` / `CGL_CFG_DEBRIS` / `CGL_CFG_BOUNCE`、`CGL_PHYS2D_USER_STORAGE`（改变结构体布局）、`CGL_CFG_ALPHA*`、`CGL_CFG_SCREEN_W/H`。把它们放进构建系统，而不是某个文件里的局部定义。
 4. **编译期断言**：`cytgl_config.h` 校验不透明度层数与预算、表盘与径向工具箱的依赖关系；`cgl_phys2d.h` 校验参考几何锚点；`cgl_iso2d.h` 与桥校验排序表容量；粒子与重力球各自校验尺寸与参数（例如恢复系数超过 256 会 `#error`）。这些断言的作用是把"参数被设成不可能的值"变成一句构建错误，而不是"效果看起来有点怪"。
 5. **数值一致性**：`CGL_PHYS2D_MAX_BODIES` 与 `CGL_ISO2D_MAX_POINTS` 必须匹配；`CGL_CFG_SCREEN_W/H` 必须与面板驱动的几何表、`cgl_screen_init()` 的校验以及位图生成工具一致；`CGL_CFG_CLOCK_STEP_MS` 决定物理速度；字号与条高会影响页面布局与徽标视口推导。
 6. `text` 段大小**依赖路径**（HAL 源码里嵌有 `__FILE__`），因此跨目录比较固件体积没有意义，只能在同一目录内比较不同配置。
@@ -3349,6 +3507,1240 @@ void app_run(void)
 
 ---
 
+## 21. 颜色渐变、一次性布局与按钮
+
+这三个模块是一起出现的，因为它们是一条链：**渐变**让一个矩形看起来像一个"面"，**布局**决定这些矩形摆在哪里，**按钮**是第一个同时需要前两者、并且接收输入的控件。三者都是"页面可以完全不用"的可选件，且都不改变带渲染器、控件树或事件模型中的任何东西。
+
+### 21.1 颜色渐变 `cgl_gradient`
+
+渐变是一个**画布图元**（函数名是 `cgl_canvas_*`），像 `cgl_arc` 一样自成翻译单元：它往 `cgl_canvas_t` 里画，不知道控件的存在，因此 pan / warp / clip / `src_clip` 全部由常规坐标路径处理，没有任何特例。
+
+两种描述方式，一个描述符结构：
+
+```c
+/* 最常见的情况：两个颜色，一次调用。 */
+cgl_canvas_fill_rect_gradient(c, r, colour_a, colour_b, CGL_GRAD_H);   /* 或 CGL_GRAD_V */
+
+/* 其他一切：建一张表（最多 CGL_CFG_GRADIENT_STOPS = 4 项）。 */
+cgl_gradient_init(&g, CGL_GRAD_V);
+cgl_gradient_add_stop(&g,   0u, CGL_RGB565(255, 255,  64));
+cgl_gradient_add_stop(&g,  96u, CGL_RGB565(255, 128,   0));
+cgl_gradient_add_stop(&g, 192u, CGL_RGB565(176,  32,   0));
+cgl_gradient_add_stop(&g, 256u, CGL_RGB565( 24,   8,   8));
+cgl_canvas_fill_rect_gradient_stops(c, r, &g);
+```
+
+位置是 Q8：0 是近端、256 是远端。`cgl_gradient_at()` 可以在任意位置采样；采样就是采样——第一个色标之下与最后一个色标之上都是**保持**而不是外推，因此调用者不可能走出自己表的范围。
+
+径向渐变用同一个描述符，参数换成"距离 ÷ 半径"：两色用 `cgl_canvas_disc_gradient()`，多色标用 `cgl_canvas_disc_gradient_stops()`（经典"受光球体"就是一个两色径向渐变）。
+
+有六件事决定开销，选方向之前值得先知道：
+
+| | 垂直（`CGL_GRAD_V`） | 水平（`CGL_GRAD_H`） |
+|---|---|---|
+| 工作量 | **每行**一个颜色 | **每像素**一个颜色 |
+| 路径 | 每行一次 `cgl_canvas_hline()` | 行指针；有 warp 时退回 `cgl_canvas_pixel()` |
+| 分数 | `cgl_math_frac_q8()`，精确 | Q24 增量累加器，每个矩形一次除法 |
+| warp | 免费正确 | 退回逐像素通道 |
+
+累加器是最有意思的一处。`cgl_math_frac_q8()` 精确，但要九次迭代；逐像素跑它，代价会比像素本身还高。所以水平走位每个矩形只算一步 Q24 步长，然后做加法：
+
+```
+step_q24 = (2^24 + span/2) / span          span = width - 1
+t        = (acc + 2^15) >> 16              acc += step_q24
+```
+
+两端仍然精确，漂移上界是 `span / 2^17` 个 Q8 单位——对本框架面向的面板宽度而言远小于 1 个 LSB。由此带来的结论是被写下来而不是被藏起来的：**同样两个颜色的水平渐变与垂直渐变，在同一分数处可能相差 1 个 LSB/通道**，这与 `cgl_color_lerp_q8()` 本身截断带来的量级相同。
+
+还有一条从 `cgl_canvas_fill_rect()` 继承的规则：这些是**填充**，不是混合。它们覆盖写入，并且覆盖该形状的每一个像素，因为框架从不替控件画背景。
+
+#### 色带与有序抖动
+
+RGB565 每个通道只有 32/64/32 级。一条只跨越其中少数几级的渐变——暗色背景是最常见的情形——画出来不是渐变，而是一摞平色带：演示页的天空（150 行的三色标垂直渐变）只有 **18** 种颜色，其中一种覆盖了**连续 18 行**。这就是肉眼看到的横向条纹，而且它不是算术 bug：每一行的答案都对，只是答案不够多。
+
+修法是把 `cgl_color_lerp_q8()` 截断时丢掉的**亚 LSB 余量**花掉。每个通道保留为"1/256 级"的分子，截断前先加一个来自 4×4 阈值表的阈值（以**屏幕像素**为索引），于是落在两级之间的值就变成这两级的一处混合，而不是其中一级。两条性质使它既便宜又安全：
+
+- **已经落在某一级上的值完全不受影响**（阈值最多伸进下一级 255/256），因此平色填充、渐变两端以及所有单色形状逐位不变——抖动开着也不会把纯色撒成斑点；
+- 阈值是（屏幕 x, 屏幕 y）的**纯函数**，不带任何状态。这是带渲染器唯一能用的形状：一条带只有 `CGL_CFG_BAND_H` 行、控件树每条带重绘一次，任何把余量从一行传到下一行的方案（误差扩散）都依赖带渲染器没有的状态，同一行会因落在哪条带里而抖动得不一样。
+
+**表的排布不是随便挑的，这一条是后来才补上的。** 垂直渐变的每一行是同一个颜色，所以一行的四个 x 相位就是表的**一整行**，"这一行的平均亮度"因此恰好等于 `sum(表的一行) / 4`。经典 4×4 Bayer 矩阵**列**平衡、**行**不平衡（四行之和是 352 / 608 / 416 / 672，均值 88 / 152 / 104 / 168 对理想值 128），于是垂直渐变的行均值被叠上一条**周期 4 的锯齿，峰峰值 ±0.16 级**——正是"看起来还有一点条纹"的来源，而且它躲得过这份文件里所有别的断言：每一行在自己的尺度上都对，4×4 块均值精确，也没有任何像素偏离它自己那一行超过一级。水平渐变看不到它，因为水平方向每列读的是表的一**列**，而 Bayer 的列全都等于 512。
+
+表因此是一块 **4 阶全完美魔方**：每行、每列、两条对角线、**每个 2×2 子块**之和都相等。2×2 那一项不能省——若想让各行均值相等而给每行同一套阈值，表里就只能装下 16 个阈值中的 4 个，行均值会退化成每级 4 个 1/4 级台阶，等于用一条真实的平色带换掉锯齿（实测：那种"每行同一多重集"的构造连 16 个阈值的置换都凑不出来）。加上 2×2 平衡才既保住局部密度均匀、又让两个轴的行列均值相等；它甚至比 Bayer 更强，因为 Bayer 的 2×2 子块之和在 416…608 之间摆动，这张表完全不变。
+
+代价：**16 B flash**（`static const` 矩阵，`CGL_CFG_GRADIENT_DITHER = 0` 时连同读它的代码一起消失）、**0 B RAM**，每像素一次查表加三次加法。实测整机：H563（showcase 页开着，渐变真正进固件）**+660 B flash**；G431（`APP_FX_SHOWCASE = 0`，渐变模块整体被 `--gc-sections` 回收）**0 B**。换成魔方与 Bayer 体积**完全一样**——同样的 16 个阈值（`8 + 16k`，阶梯不变，所以"已经落在某一级上的值不受影响"照旧），只是换了位置。
+
+这两条性质不是只写在注释里，而是有断言守着的：`tests/gradient_host_test.c` 第 10 节把同一条渐变画两遍——一遍按整屏一条带，一遍按 43 条 `CGL_CFG_BAND_H` 行带（绑定方式与 `cgl_display_present()` 逐项一致：指向带首行的缓冲、带首行的**屏幕行号**、带矩形作裁剪），要求两幅图**逐字节相同**。这里有一条容易骗过人的边界值得记下：**4×4 矩阵的高恰好等于 `CGL_CFG_BAND_H`**，而带内行号与屏幕行号在一个带高为 4 的倍数的带里恒等模 4，所以"相位误绑带内行号"这类 bug 在出厂几何下**正好不可见**；抓住它的是同一节点里那条**带高 1 行**的绑定——它不是播放器会用到的形状，而是同一条性质的极端。另有一条同尺度的边界：抖动的强制项加在**移位之前**，所以一个像素相对它所在行的截断值最多上移一级、永不下一级（分子最大 `63*256`，加阈值 248 仍不足 `64*256`，因此不需要 clamp，也不可能出现杂色噪点或色相翻转）。
+
+写在这个渐变之上时有两件事值得先知道：抖动填充的像素**不等于** `cgl_gradient_at()` 在该位置的返回值（差至多一级，4×4 邻域平均回来才是它）——断言请写在邻域上或带 1 级容差；以及 `cgl_gradient_at()` 本身永不抖动（它没有坐标），需要自己逐像素画的自定义控件若想要抖动，走的是光栅器而不是采样函数。
+
+第 11 节补的是**表本身的排布**：同一条演示天空渐变，64 px 宽（16 个整周期）、172 行（43 个整周期）铺开，对每行取 64 个像素的**行均值**，用**弦**去趋势（`v[i] - v[0] - i*(v[n-1]-v[0])/(n-1)`，乘 `n-1` 保持整数）后按 `y & 3` 折叠，测各相位均值的峰峰值。整条流程不用一个浮点。实测：**本表 6（0.023 级）**、**Bayer 72（0.281 级）**、关抖动 39——所以界取 **24**，比发布值宽 4 倍、比它要抓的那个值小 3 倍。关抖动时断言反过来写（那时的相位依赖**就是**量化本身，即"未抖动渐变本就是一摞平色带"的另一面），两种配置都必须过。
+
+### 21.2 一次性布局 `cgl_layout`
+
+每个控件都由绝对 `cgl_rect_t` 定位，这是有意的：带渲染器没有布局阶段。代价是**总得有人**算出这些矩形，而在这个模块出现之前，那个人是每个页面自己——同一套"加上间距、维护一个游标"的算术被复制进每一个控件超过两个的页面里。
+
+它不是一个约束求解器，也不是第二套几何模型。没有 measure 阶段、没有脏标记传播、没有逐帧工作：布局函数读取 box 和控件**当前的**尺寸，用 `cgl_widget_set_frame()` 写入 frame，然后返回。绘制、事件、剔除、命中测试一概不变，控件也分辨不出自己的 frame 是页面写的还是这个模块写的。
+
+在 `on_create()`（或"每次进入都要重排"的页面的 `on_frame()`）里调用，**一次**。逐帧调用既没意义又很贵，因为 `cgl_widget_set_frame()` 会把旧矩形和新矩形都标记为损坏。
+
+```c
+cgl_widget_t *row[3] = { &a.base, &b.base, &c.base };
+
+/* 打包，保留各条目自己的尺寸。 */
+cgl_layout_stack(row, 3, cgl_rect_wh(8, 8, 300, 26), CGL_LAYOUT_ROW, 6, CGL_LAYOUT_CENTER);
+
+/* 或者把 box 均分成等宽槽位，并把交叉轴拉伸满。 */
+cgl_layout_stack_equal(row, 3, cgl_rect_wh(8, 8, 300, 26), CGL_LAYOUT_ROW, 6);
+
+/* 网格：第 i 个条目落在第 i % cols 列、第 i / cols 行。 */
+cgl_layout_grid(items, 6, cgl_rect_wh(8, 40, 300, 120), 3, 2, 4, 4);
+
+/* 跨列：一个横跨两列的标题。 */
+cgl_widget_set_frame(title, cgl_layout_cell(box, 2, 3, 4, 4, 0, 0, 2, 1));
+```
+
+对齐是 `CGL_LAYOUT_START / CENTER / END`，而且**故意不是** `cgl_align_t`：后者回答"一行文字在自己盒子里靠哪边"，名字与书写方向有关；前者回答"一个盒子在盒子里靠哪边"，两个轴都适用。三种对齐 × 两种轴 = 六种组合，而 END 在列布局里是下边缘、在行布局里是右边缘。
+
+三件这个模块拒绝保持沉默的事：
+
+- **溢出被计数，不被裁剪。** 没有任何东西会缩放去适应；越出 box 的条目计入 `cgl_layout_overflow()` 并按算术结果绘制。悄悄把自己挤进去的布局，会在它被写的那个面板上看起来"几乎对"，而在下一个面板上错。
+- **退化网格被整体拒绝。** `cols == 0`、`rows == 0`、间距宽过 box、或条目数多于格子数：该调用计入 `cgl_layout_rejected()`（`cgl_layout_cell()` 还会返回 `cgl_rect_none()`）。条目多于格子时**整个调用**被拒绝而不是先放前几个——一个"只有一半按钮存在"的页面，比一个"一个都不存在"的页面更糟。
+- **等分一定齐平。** 除法余数按"累积除法"一次一个地摊到前面的槽位上，因此任何两个槽位相差不超过 1 像素，而整行仍然与 box 的远端齐平。另一种做法（把余数全给最后一个槽位）会在 box 不是整数倍时让最后一个按钮明显更宽。
+
+### 21.3 按钮 `cgl_button`
+
+框架中第一个**接收输入**的内置控件。它和别的控件一样遵循 16.1 的配方（首成员是 base、一张虚表、`draw` 填满自己的 frame、setter 只在像素真的会变时才标记损坏），并在此之上加了三个状态和两扇输入门。
+
+| 状态 | 填充 | 标题 |
+|---|---|---|
+| 释放 | `bg`；挂了渐变时用 `grad` | `fg` |
+| 按下 | `bg_press`；挂了渐变时用 `grad_press` | `fg`，并按 `press_shift` 像素偏移 |
+| 禁用 | `bg` 向 `corner` 淡入一半 | `fg` 向该填充色淡入 |
+
+`pressed` 是控件自己的**状态**，不是"一帧的瞬时量"：手指按下期间按钮一直保持按下，直到配对的释放事件到来。正是这一点让"滑出按钮再松手"变成取消点击而不是触发点击——手写触摸处理里最常见的一个 bug。
+
+**输入：框架没有焦点管理器。** 没有键盘、没有 tab 顺序，也没有一个"当前控件"的概念——一个页面可能同时持有表盘、列表和三个按钮。所以按钮从两处取输入，由页面决定哪一处在生效：
+
+```c
+/* 触摸：按按钮的 frame 做命中测试（含 offset）。自成一体。 */
+/* 按键：只在该按钮 focused 为真时响应——由页面搬动这个标志，它就是"光标"。 */
+cgl_button_set_focused(&ok, true);
+```
+
+两扇门都只在自己**真的**处理了事件时才返回 true（"已消费"），否则 `cgl_widget_dispatch_event()` 继续往下走。没有按下在飞的释放事件不算自己的；落在 frame 之外的 `TOUCH_DOWN` 也不算自己的。
+
+回调在**按下期间释放**时触发：
+
+```c
+static void on_ok(cgl_button_t *b, void *user)
+{
+    cgl_page_nav_request(&app->nav, CGL_NAV_POP, CGL_TRANS_AUTO, NULL);
+}
+cgl_button_set_on_click(&ok, on_ok, app);
+```
+
+两条来自带流水线、不可协商的规则：
+
+- **控件覆盖自己的整个 frame**，包括 `radius > 0` 时的四个角落区域。圆角矩形不覆盖自己的 frame，而框架不替控件画背景，所以 `corner`（"按钮背后是什么颜色"，即页面底色）会被画进这些角落。`radius == 0`（默认）根本不需要 corner 色。
+- **`corner` 同时也是 `disabled` 淡入的目标**，这正是它是一个字段而不是一个常量的原因：如果朝 `border` 变暗，那么在页面从未设置边框色的那天（`border` 默认等于 `bg`），禁用态就会和启用态一模一样。
+
+`border_w` 同时充当内边距，与 `cgl_bar` 完全一致：标题在 inset 了 `border_w` 的 frame 里排版，没有第二个 inset 旋钮，因为两者永远会被设成同一个数。
+
+渐变是**指针**而不是拷贝：`cgl_button_set_gradient()` 收的是 `const cgl_gradient_t *`，因此渐变可以是 Flash 里的 `static const`，十个按钮共享一份。它们的生命周期必须覆盖按钮的。
+
+### 21.4 该选哪一个
+
+| 你想要 | 用 |
+|---|---|
+| 一个不是纯色的面板 | 在控件的 `draw` 里用 `cgl_canvas_fill_rect_gradient()` |
+| "受光球体" / LED / 向外淡出的投影 | `cgl_canvas_disc_gradient()` |
+| 粒子引擎的火焰 / 热力色带 | 四色标 `cgl_gradient_t` + `cgl_gradient_at()` 采样 |
+| 一列五个按钮 | `cgl_layout_stack_equal()` |
+| 2×3 网格上方的标题条 | `cgl_layout_grid()` + 带跨列的 `cgl_layout_cell()` |
+| 进入时重新排版的页面 | 同样的调用，放在 `on_frame()` 里 |
+| 单键板上的"光标" | 由页面搬动的 `cgl_button_set_focused()` |
+| 一个必须看起来"失效"的按钮 | `cgl_button_set_disabled()` |
+
+---
+
+## 22. 手势，以及需要手势的控件
+
+第 21 章最后落在按钮上，它一次吃一个事件。这一章讲的是**运动**形式的输入：手指在这里按下、游走、在那边抬起。三件东西是一起出现的，顺序就是它们的依赖顺序——一个把事件变成手势的识别器，以及两个否则各自都要重新推导"什么叫拖拽"的内置控件。
+
+### 22.1 手势识别器 `cgl_touch`
+
+原材料框架里早就有了：`cgl_event_t` 有 `CGL_EV_TOUCH_DOWN / MOVE / UP`，`cgl_widget_hit_test()` 回答"这个点下面是哪个控件"，`cgl_button` 演示了控件怎么消费一次触摸。这些都没给**页面**一个每个触摸 UI 都会问的下一个问题——"刚才那是点按、长按、拖拽还是一次甩动"——而每个页面自己写一遍，就是五个页面对"什么叫滑动"各执一词的由来。
+
+```c
+/* 页面结构体里 */
+cgl_touch_t touch;
+
+static void mypage_attach(cgl_page_t *page, const cgl_page_ctx_t *ctx)
+{
+    ...
+    cgl_touch_init(&pg->touch, on_gesture, pg);
+}
+
+/* 在 on_event 里，早于控件树看到它 */
+static bool mypage_event(cgl_page_t *page, const cgl_event_t *ev)
+{
+    const cgl_page_ctx_t *ctx = cgl_page_ctx(page);
+    my_page_t *pg = (my_page_t *)page->user;
+
+    cgl_touch_feed(&pg->touch, ev, cgl_screen_clock(ctx->screen)->now_ms);
+    return cgl_widget_dispatch_event(page->root, ev);
+}
+
+/* 在 on_frame 里，这样长按是在手指还按着的时候到达 */
+static void mypage_frame(cgl_page_t *page, const cgl_clock_t *clk)
+{
+    my_page_t *pg = (my_page_t *)page->user;
+
+    cgl_touch_tick(&pg->touch, clk->now_ms);
+}
+```
+
+状态机，阈值取 `cytgl_config.h` 里的默认值：
+
+```
+按下 ──(没移动，很快松开)──────────────────────> TAP
+     ├─(按住超过 CGL_CFG_TOUCH_LONG_MS = 600)──> LONG_PRESS     （按住期间）
+     └─(移动超过 CGL_CFG_TOUCH_SLOP_PX = 6)────> DRAG_BEGIN
+             然后每次移动───────────────────────> DRAG_MOVE
+             松手时──────────────────────────────> DRAG_END
+                  另外，如果又长又够快，
+                  紧跟一个 SWIPE_LEFT / RIGHT / UP / DOWN
+```
+
+关于它，有四件事是**选择**而不是后果，且都属于"不出问题就看不见"的那类：
+
+- **它从不消费事件。** `cgl_touch_feed()` 的返回值意思是"处理这个事件时至少投递了一个手势"，这是信息，不是所有权。树里有控件的页面，之后仍会把同一个事件分发下去；这正是"一个页面既能拥有滑条、又能用滑动导航"的前提。
+- **DRAG_END 一定会发出，滑动可能在它之后。** 滑条必须能把值放下，无论手指是甩的还是慢慢抬的；而用滑动导航的页面想要的是甩动。只发其中一个，就会逼每个使用者自己去推导另一个。
+- **滑动需要速度，而不只是距离。** 光有 `CGL_CFG_TOUCH_SWIPE_MIN_PX = 30`，会把"用一秒把滑条拖 200 px"判成滑动，所以判据是 `位移 >= min_px 且 位移 * 1000 >= min_speed * 时长`，且只看**主导轴**。在滑条上快速拖拽仍可能被判成滑动，这就是每个手势都带**起点**坐标的原因：拿它做命中测试，由页面决定这次手势属于谁。
+- **时间只以差值形式使用。** `now_ms` 每 49.7 天回绕一次，而它的每一处用法都是无符号的 `now - t0`——所以一次跨越回绕的按压仍然有正确的时长。代码里刻意没有"当前时间比按下时间新吗"这种比较。
+
+`cgl_touch_tick()` 是让长按手感正确的那一步（在阈值处、手指还按着时就到达）。忘记调用它的页面仍然拿得到——只是变成在松开时到达——所以这个疏漏损失的是时机，不是手势本身。
+
+两个把手势变成导航的辅助函数是**页面调用的函数**，而不是识别器安装的绑定：装一个绑定就会把唯一的回调槽从页面自己手里拿走。
+
+```c
+static void on_gesture(const cgl_gesture_ev_t *g, void *user)
+{
+    my_page_t *pg = (my_page_t *)user;
+
+    if (cgl_touch_nav_back(g, pg->nav)) { return; }        /* 右滑 -> POP */
+    if (cgl_touch_nav_push(g, pg->nav, &pg->app->detail))  /* 左滑 -> PUSH */
+    { return; }
+}
+```
+
+两者都传 `CGL_TRANS_AUTO`，于是导航器为 POP 选 `SLIDE_RIGHT`、为 PUSH 选 `SLIDE_LEFT`：手势与画面一致，而两者都没有点名任何转场。
+
+### 22.2 滑条 `cgl_slider`
+
+滑条是一个可以被推的条。`cgl_bar` 问"这个值走到哪了"，滑条问"手指下面是哪个值"，两个方向都走同一对共享映射——`cgl_math_frac_q8()` 与它的逆 `cgl_math_value_q8()`（正是为此加进 `cgl_math` 的）——这就是为什么它的手柄，正好落在"同样范围、同样 frame 的 bar 画同一个值"的位置上。
+
+```c
+cgl_slider_init(&pg->volume, "volume", cgl_rect_wh(20, 40, 260, 20),
+                CGL_CFG_BG_COLOR, CGL_RGB565(64, 70, 84), CGL_CFG_ACCENT_COLOR,
+                CGL_CFG_FG_COLOR);
+cgl_slider_set_range(&pg->volume, 0, 100);
+cgl_slider_set_on_change(&pg->volume, on_volume, pg);
+```
+
+| 手势 | 效果 |
+|---|---|
+| 在 frame 内 `TOUCH_DOWN` | 抓住，并**跳到该位置** |
+| 抓住期间 `TOUCH_MOVE` | 跟随手指，钳制在范围内 |
+| `TOUCH_UP` | 释放 |
+
+在 frame 上任意处按下都会跳到手指下的那个值。另一种做法（"只有手柄能抓，轨道按固定步长翻页"）是桌面滚动条的模型，而它在手指下是错的：用户指的是他想要的那个**值**，不是那个手柄。这样还让控件在"手柄 2 px 宽"和"手柄 20 px 宽"时行为完全一致。
+
+绘制全部使用框架的圆头描边（它本身已经是抗锯齿胶囊）：一条凹槽、同一条凹槽在手柄处截断、以及横跨凹槽的手柄。控件里没有圆角矩形的代码，而胶囊有一个必须记住的算术细节：圆头会在**每一端**把描边延长其厚度的一半。所以 `track_w` 被钳制到不超过 `knob_thick`，而每一处长度都以"我要的总长度"来表达。这点搞错，手柄就会正好以 `knob_thick / 2` 像素挂在凹槽外面。
+
+`on_change` 只在**用户**移动时触发。拖拽和 `cgl_slider_nudge()` 会调它；`cgl_slider_set_value()` 不会。这个划分正是让页面能把滑条与自己的数据模型保持同步、而这次写入不会以"用户改了它"的身份回来、再把值发出去一遍。
+
+它**不做按键处理**：框架没有"左"和"右"的键码，在这里发明一个就等于替所有页面决定了"点一下意味着什么"。单键板由页面自己的按键处理调用 `cgl_slider_nudge()` 来驱动滑条。
+
+### 22.3 开关 `cgl_toggle`
+
+开关的全部价值在于"**瞄一眼就知道答案，不用读**"，所以旋钮会滑（位置说方向），轨道也会变色（颜色隔着房间就能看出来）——由**同一个** `cgl_anim_t` 驱动，因此两者不可能对"翻转进行到几成"有不同看法。
+
+```c
+cgl_toggle_init(&pg->wifi, "wifi", cgl_rect_wh(20, 120, 70, 32),
+                CGL_CFG_BG_COLOR, CGL_RGB565(56, 64, 88), CGL_CFG_ACCENT_COLOR,
+                CGL_CFG_FG_COLOR);
+cgl_toggle_set_on(&pg->wifi, true, false);   /* false = 直接吸附，不做入场动画 */
+cgl_toggle_set_on_change(&pg->wifi, on_wifi, pg);
+```
+
+| 手势 | 效果 |
+|---|---|
+| 内部按下、内部松开 | 翻转 |
+| 内部按下、外部松开 | 取消 |
+| `focused` 时 `KEY_UP` | 翻转 |
+
+两扇门都跟 `cgl_button` 一致：释放才动作，所以滑出会取消；键盘只在 focused 时才接管。`KEY_DOWN` 故意**不**消费——开关没有可供它展示的按下外观（它的反馈就是翻转本身，而"按到一半"的开关会变成一个意思是"也许"的动画），吞掉这个键只会把它从别的控件那里抢走。
+
+吸附与动画的终点是**同一批像素**：`animate = false` 是启动同一个补间、时长为 0、并立即结束它。这就是为什么"恢复保存的设置而不做动画"看起来与"用户翻转并播放完毕"完全一致——否则页面一打开，所有开关都会差一个像素。
+
+与滑条不同，`cgl_toggle_set_on()` **会**触发 `on_change`。这不是不一致："状态变了"无论由谁引起都是同一个事件；而滑条的回调存在的意义，恰恰是不让页面自己的写入绕回来。
+
+### 22.4 该选哪一个
+
+| 你想要 | 用 |
+|---|---|
+| "按住这里打开菜单" | `CGL_GEST_LONG_PRESS`（并在 `on_frame` 里调 `cgl_touch_tick()`） |
+| 右滑返回 | 手势回调里的 `cgl_touch_nav_back()` |
+| 用户拖拽的连续值 | `cgl_slider` |
+| 用户拖拽、同时你也会从模型写值的连续值 | `cgl_slider` + `set_value()`（它不会回弹） |
+| 开/关，隔着房间也要看得见 | `cgl_toggle` |
+| 单键板上的开/关 | `cgl_toggle` + `set_focused()` |
+| 恢复时必须带过渡的开/关 | `cgl_toggle_set_on(..., true)` |
+| 最原始的"刚才碰的是哪个控件" | `cgl_widget_hit_test()`（你不需要这个模块） |
+| 一个小巧、可着色的字形（箭头、电池、文件夹） | `cgl_icon`（第 27 章）；一张 1 位掩码，任意颜色，任意整数倍放大 |
+| 同一个字形在一列里重复出现 | `cgl_list` 行的 `cgl_list_item_t::icon`——一张掩码被每一行共享，不需要每行一个控件 |
+| 一列供用户挑选的行，比屏幕还长 | `cgl_list`（第 27 章）；条目是调用者拥有的数组，所以常量表不花任何代价 |
+| 没有触摸面板的板子上的一列行 | `cgl_list` + 在页面自己的 `on_event` 里调 `move()` / `move_page()` / `activate()`（它不消费按键） |
+
+## 23. 软边、阴影与带内模糊
+
+### 23.1 这一模块为什么模糊“几何”而不是“像素”
+
+常规的软件模糊是读目标周围的像素再求平均。对一个大区域，这个渲染器做不到，而原因决定了 `cgl_blur.h` 里每一个 API 的形状：
+
+1. **没有帧缓冲。** `320 x 172 x 2 = 110 KB`，装不进这个框架瞄准的 32 KB RAM。真实存在的是**一条带**：`CGL_CFG_BAND_H` 行，由控件树光栅化后推出去。
+2. **一条带只有四行高。** 半径为 *r* 的垂直模糊需要正在写的那一行上下各 *r* 行，而那些行根本不在缓冲区里。每条带都从根重画控件树，所以**内容**是可复现的——但一个图元无法要求控件树去重画相邻行：walker 已经在一次绘制调用里面了。
+3. 因此**垂直方向**的像素模糊只有在区域落在一条带以内时才是精确的。更高的区域，其垂直窗口会在每条带的边界上被截断。
+
+所以这个模块有两个家族，它们是不同的工具：
+
+* **软边图形（23.2）**——被模糊的边**就是**一条覆盖率斜坡，而不是覆盖率台阶，所以斜坡由几何闭式算出来。结果只是图形的函数：与带无关、没有接缝、不需要暂存区、不占额外 RAM，而且每像素 O(1) 而不是 O(半径)。这和框架在页面转场上已经做过的取舍是同一个：那里也是变形几何而不是重采样图像（见 `cgl_canvas.h` 顶部的说明）。
+* **带内盒式模糊（23.3）**——这个是真的在对像素求平均，也是做毛玻璃的唯一办法（“把背后的一切糊掉”按定义无法从几何得知）。它水平方向精确、垂直方向受带限制，而模块会把每一次被这条限制卡住的调用都计数。
+
+两者都只用整数、不分配内存，并且都尊重 pan、clip 与 warp。
+
+### 23.2 软边图形
+
+```c
+/* 用 feather 像素的平滑阶跃斜坡代替一像素台阶的矩形 */
+void cgl_canvas_fill_rect_soft(cgl_canvas_t *c, cgl_rect_t r, uint8_t feather,
+                               cgl_color_t color, uint16_t alpha_q8);
+
+/* 矩形的投影：先按 (dx,dy) 平移，再按 spread 外扩，再按 feather 羽化 */
+void cgl_canvas_shadow_rect(cgl_canvas_t *c, cgl_rect_t caster, int16_t dx, int16_t dy,
+                            uint8_t spread, uint8_t feather, cgl_color_t color,
+                            uint16_t alpha_q8);
+
+/* 边缘是径向斜坡的圆盘：圆形按钮的投影、光晕、软点 */
+void cgl_canvas_disc_soft(cgl_canvas_t *c, int16_t cx, int16_t cy, int16_t radius,
+                          uint8_t feather, cgl_color_t color, uint16_t alpha_q8);
+```
+
+有三条性质值得知道，因为这三条都是截图看不出来的：
+
+**墨量预算是精确的。** 沿一行，左斜坡 + 平坦中段 + 右斜坡的覆盖率之和恰好等于矩形的宽度，所以羽化矩形覆盖的面积与同尺寸硬矩形**完全一样**。它成立的原因是斜坡是平滑阶跃，而平滑阶跃满足 `s(t) + s(256-t) == 256`：斜坡向内的那一半与向外的那一半逐像素抵消。之所以要坚持这一点：一块**差不多**对的阴影，与它旁边的面板就是两个不同的灰，而画面上没有任何东西会告诉你。（`blur_test` 用整行求和来断言它，容差就是屏幕自身的颜色截断误差。）
+
+**羽化以图形边界为中心。** 矩形的闭区间 `[x0, x1]`，其边界在 `x0 - 0.5`，而斜坡是从**像素中心**量的，所以那半个像素必须带进算术里。搞错它会把每一条软边整体平移半像素，而它只在一个地方露出来：镜像对 `(x0-1-k, x0+k)` 不再和等于 256。（同样是 `blur_test` 里的断言，也是 `cgl_blur.c` 开头专门写一段注释的原因。）
+
+**内部不做除法。** 两种图形都用“到边缘的距离”的比较来回答“完全覆盖”和“一个像素都不碰”，所以每行只有 `2 x feather` 个边界像素会走到除法。这是全屏软边还付得起代价的原因，也是软边图形的代价正比于它的**边界**而不是面积的原因。
+
+两种图形得到斜坡的方式不同，这一点值得一句话。矩形的覆盖率可以分离成“行项 × 列项”，所以每像素一次乘法就够了。圆盘不行——斜坡是到中心的距离的函数——所以 `cgl_canvas_disc_soft()` 按行走，在每一行里先用“加倍再平方的距离”比较把两个**精确**半径（内边界、外边界）定下来，只对两者之间的环带调用整数平方根。两个更省事的估计（`d ~= (d^2 + r^2)/2r` 与 `2d ~= (r^2 - d^2)/r`）都试过，都不对：它们是 `d = r` 处的切线，误差按 `(d - r)^2` 增长，向中心方向没有上界。半径 40、羽化 8 时圆盘的面积仍然是对的、误差看不出来；半径 6、羽化 12 时，斑块的**中心**就丢了 16% 的覆盖率。只对环带做一次平方根既精确，在四行的带里也不过几十次调用。
+
+### 23.3 带内盒式模糊，以及它能做什么、不能做什么
+
+```c
+void cgl_canvas_box_blur(cgl_canvas_t *c, cgl_rect_t r, uint8_t radius);
+void cgl_canvas_frost(cgl_canvas_t *c, cgl_rect_t r, uint8_t radius,
+                      cgl_color_t scrim, uint16_t scrim_alpha_q8);
+```
+
+`CGL_CFG_BLUR_PASSES`（3）遍水平，再同样多遍垂直，每一遍都是在 `2r+1` 个样本上的真正盒式平均，用滑动窗口累加器实现：每像素每遍一次加法、一次减法。它**原地**进行，窗口环存在栈上，所以既不分配内存也不需要暂存区。它模糊的是“`r` 里已经画好的内容”，并把 `r` 自己的边界当作世界的边界——这既是“把这一块糊掉”最实用的解读，也让面板移动时结果稳定。
+
+两个实现陷阱值得记录下来，因为写这一模块时都踩到了，而且两个都会产出看起来很合理的画面：
+
+**求平均必须逐通道。** RGB565 把三个通道并排打包在一个整数里，通道之间没有进位空间，而除法就是进位。对**打包值**求平均会把红场的除法余数漏进绿场：一个白像素在 3x3 里平均出来是 `(0xFFFF + 4) / 9 = 0x1C72`，其绿通道是 35 而不是 7。在一幅真实场景上，总的绿墨量是 1814，而输入只有 63——模糊**造出了**墨，而画面看上去仍然像一次模糊。`cgl_blur.c` 保存三个通道的和，乘以 `65536 / n`（每遍算一次的倒数；那个“加一半再右移”的取整偏移同时让常量场精确不变——截断式平均每遍丢一个 LSB、一次模糊丢三个，而“矩形有点变暗”最后会被怪到屏幕上）。
+
+**垂直方向受限于带。** 水平方向全部精确，因为一行在缓冲区里是完整的。垂直窗口一旦需要带外上下方的行就无处可读，只能改为在带边界截断。`blur_test` 里的实测，是把逐带渲染与同一场景在整屏高度画布上的模糊做比较：
+
+| 场景 | 绿通道最大差值（满量程 63） |
+|---|---|
+| 竖直硬边（只在 x 方向变化） | **0**——逐带与整屏**完全一致**，因为“沿列恒定的场”的垂直平均是恒等变换 |
+| 水平硬边（只在 y 方向变化） | **19** |
+| 点阵（两个方向都有细节） | **10** |
+
+所以只在水平方向变化的场，逐带模糊与整体模糊**完全相同**，代价落在沿 y 的细节上。实际含义：
+
+* 高度**不超过一条带**的磨砂是精确的；
+* 更高的磨砂压在平滑背景上（颜色渐变、纯色填充——面板压页面时最常见的情形）看起来是对的，因为垂直分量平均的始终是它真正持有的那些行；
+* 更高的磨砂压在高对比细节上（文字、照片、点阵）会读作水平拉丝，因为每条带的垂直分量都从头开始；
+* 提高 `CGL_CFG_BAND_H` 会让“精确”的情形按比例变高，代价是每条带缓冲 `CGL_CFG_BAND_H x 宽度 x 2` 字节（取舍写在 `cytgl_config.h` 里）。
+
+`cgl_blur_band_clipped()` 会数出每一次“垂直窗口被带边界而不是被矩形自身边界截断”的调用，于是“磨砂看起来有条纹”在变成一项调查之前先变成一个数字。`cgl_blur_rejected()` 数出被拒绝的调用：半径超过 `CGL_CFG_BLUR_MAX_RADIUS`（窗口环就是那么大的栈数组）、在 warp 下请求像素模糊（warp 下“这一行上面那一行”并不是窗口以为的那个邻居，模糊会沿着变形拉丝），或者半径为 0 的软圆盘。
+
+`cgl_canvas_frost()` 是模糊加一层半透明蒙版，放在一次调用里，免得两者作用在略有差异的矩形上。蒙版是让它读作“玻璃”而不是“脏污”的东西：只做模糊，背景的对比度一点没变。
+
+### 23.4 阴影控件
+
+```c
+typedef struct
+{
+    cgl_widget_t base;
+    cgl_rect_t caster;   /* 投射阴影的图形，屏幕坐标 */
+    cgl_color_t color;
+    int16_t dx, dy;
+    uint16_t alpha_q8;
+    uint8_t spread;
+    uint8_t feather;
+    int16_t round;       /* > 0：改由这个半径的圆盘投射，而不是矩形 */
+} cgl_shadow_t;
+
+cgl_rect_t cgl_shadow_extent(const cgl_shadow_t *s);
+void cgl_shadow_set_caster(cgl_shadow_t *s, cgl_rect_t caster);
+```
+
+阴影画在投射它的控件 frame **之外**，而每个控件默认带 `CGL_WF_CLIP`——walker 在调用 `draw` 之前就把画布裁剪设成了 frame，所以面板在物理上无法在自己周围画阴影。把阴影塞给面板意味着要清掉裁剪标志，而那会同时让它**不再**把子控件裁在自己的盒子里：为了一个装饰丢掉一个正确的容器。所以阴影是一个独立控件，作为**更早的兄弟**绘制：
+
+```c
+/* 阴影必须排在兄弟中的前面：绘制顺序就是插入顺序。 */
+cgl_shadow_init(&card_sh, "card_sh", frame, 5, 7, 2, 12, CGL_RGB565(0, 0, 0), 170u);
+cgl_panel_init(&card, "card", frame, CGL_RGB565(232, 236, 245), CGL_RGB565(120, 140, 180));
+cgl_widget_add_child(&root.base, &card_sh.base);
+cgl_widget_add_child(&root.base, &card.base);
+```
+
+这个拆分让阴影控件成为一个自然的所有者：它承担了两件阴影需要、而面板不需要的记账工作：
+
+1. **剔除。** walker 用控件的 frame 做剔除，所以如果阴影的 frame 就是投射体的盒子，那么在“只含光晕”的那些带里它会**消失**。因此这个控件的 frame 永远是阴影的**整个触及范围**（`cgl_shadow_extent()`），每个 setter 都会重算。`blur_test` 把一块阴影画进只含光晕的带里，并数出参与绘制的像素。
+2. **损坏。** `cgl_widget_invalidate()` 只上报 `w->frame`，所以移动阴影时标记的是旧范围与新范围的**并集**——这才让旧光晕下面的那些带重画背景（那段背景本来就透在光晕里）。只标记新范围，就会在身后留下一道上一帧阴影的残影，也就是经典的“阴影擦不掉”。
+
+frame 是**派生**的：页面必须用 `cgl_shadow_set_caster()` 移动阴影（通常在移动它所属控件的同一处），绝不要用 `cgl_widget_set_frame()`。它的 `event` 是 `NULL`，因此从不消费输入：落在光晕上的事件在分发顺序里仍然会到达它后面的控件。（`cgl_widget_hit_test()` 对光晕上的点会返回它，这是在陈述“那里有可见像素”，不是错误。）
+
+### 23.5 该用哪一个
+
+| 你想要 | 用什么 |
+|---|---|
+| 浮在页面上方的卡片、菜单、对话框 | `cgl_shadow` + 其后的 `cgl_panel` |
+| 圆形操作按钮配圆形阴影 | `cgl_shadow` + `cgl_shadow_set_round()` |
+| 柔和光晕、羽化高光 | 在自定义控件里调用 `cgl_canvas_fill_rect_soft()` |
+| 压住平滑背景的毛玻璃面板 | `cgl_canvas_frost()` |
+| 一条带高（`CGL_CFG_BAND_H`）的磨砂条 | `cgl_canvas_frost()`——精确 |
+| 高于一条带、且压在高对比细节上的磨砂 | `cgl_canvas_frost()`，并读 `cgl_blur_band_clipped()`；或提高 `CGL_CFG_BAND_H` |
+| 非矩形/非圆盘图形的柔边 | 大羽化的 `cgl_canvas_fill_rect_soft()`，或用 `cgl_canvas_pixel_blend_q8()` 自写光栅器 |
+
+## 24. 可编程粒子：屏幕空间发射器
+
+### 24.1 为什么是第二个粒子模块
+
+`cgl_particles`（15.5）是一个**场景**：某个拟合好的 3D Logo 的 500 个粒子、一次爆发、一台环绕透视相机、一次深度排序和一张倒数表，调到某一个效果看起来对了为止。`cgl_emitter` 是一个**源**：一个小描述符，在屏幕空间里持续产出粒子，没有相机也没有深度。火焰、烟雾、火星、按压波纹。
+
+一个库里有两套粒子系统通常是坏味道，所以这个决定值得记录下来。本模块新增的三件事是
+
+1. 逐粒子的**颜色与不透明度**，由粒子自身的年龄驱动；
+2. **随时间**发射——是速率，不是一次爆发；
+3. **碰撞**：粒子可以撞到东西，并被告诉该怎么办；
+
+而每一件都落在 `cgl_particles` 一个**公开的**（而不是偶然的）不变量上：
+
+| 不变量 | 破坏它的代价 |
+|---|---|
+| 粒子是 **12 字节**，头文件里有一处 `_Static_assert` 和一段 WARNING 专门说这件事 | 碎裂页把它的存储与物理世界做覆盖，并按 `CGL_PARTICLES_STORAGE_BYTES()` 定尺寸。一个与剩余寿命**独立**的年龄字段（可变寿命需要它）在那里要多占 1 字节，而 500 个粒子各多 1 字节，会把一个只剩 2.4 KB BSS 余量才装下的缓冲区撑大 17% |
+| 世界是 **Q8.8 的 ±120 px 窗口**，用针对 Logo 网格的编译期断言守着 | 屏幕空间需要整个面板**外加**粒子飞出去的空间，恰好是"分辨率要紧、量程不要紧"的反面 |
+| **完全没有发射**：云一次性建好，一个 `hit` 字节负责释放 | 速率是**发射器**里的状态而不是粒子里的，所以它**可以**被加进去——但它周围的那个效果就是一次爆发，一旦长出速率它就不再是那个效果了 |
+| **没有屏幕空间几何** | 计划要的碰撞是撞地板线或按钮，而它们根本不在那个拟合好的 3D 世界里 |
+
+所以两者分开，各自有各自的格式、各自的池，只有一件事相同：本仓库的家规。只用整数、不用堆、不占静态存储、引擎半边只依赖 C 标准库、每一个静默失败都配一个计数器、每一个不显然的取舍都在下一个人会站的位置旁边写下理由。
+
+发射器说的是 **Q12.4**，与 `cgl_phys2d` 同一个格式——这不是巧合而是特性：页面可以把粒子位置交给刚体（或反过来）而无需转换，这正是"用手指拖一个刚体、火星从它身上飞出来"那个场景。
+
+### 24.2 描述符，以及全零陷阱
+
+```c
+typedef struct
+{
+    int32_t ox_q4, oy_q4;        /* 发射原点，Q12.4 屏幕像素                  */
+    uint8_t shape;               /* POINT / RECT / DISC                      */
+    int16_t shape_w_q4, shape_h_q4;
+    uint8_t dir_a;               /* 方向锥中心，0..255 = 一整圈               */
+    uint8_t cone_a;              /* 半角：0 = 一束，128 = 全向                */
+    int16_t vmin_q4, vmax_q4;    /* 初速范围，Q12.4 像素/步                   */
+    uint8_t life_min, life_max;  /* 寿命范围，单位为逻辑步                    */
+    uint16_t rate_q8;            /* 每 256 逻辑步发射几个粒子                 */
+    int16_t ax_q4, ay_q4;        /* 恒定加速度，Q12.4 像素/步²                */
+    int16_t turb_q4;             /* 逐粒子的加速度抖动                        */
+    uint8_t drag_shift;          /* `v -= v >> drag_shift`；0 = 无阻尼        */
+    uint8_t size, draw;          /* 绘制器：点尺寸/光晕半径，与模式           */
+    cgl_emitter_stop_t stop[CGL_EMITTER_RAMP_STOPS];
+    uint8_t stop_count;
+    uint16_t flat_color, flat_alpha_q8;
+} cgl_emitter_desc_t;
+```
+
+纯数据、**没有指针**：页面可以把一个预设放进 Flash，一次调用装上（`cgl_emitter_set_desc()`），这正是描述符是结构体而不是二十个 setter 的原因。页面**每帧**确实会改的两个字段——喷嘴在哪、龙头开多大——有各自的 setter，而且写进描述符本身而不是第二份拷贝（`cgl_emitter_set_origin()`、`cgl_emitter_set_rate()`）。
+
+`cgl_emitter_desc_default()` 填入参考"火星"预设，而**先调它**这件事比听起来重要：**全零结构体不是合法描述符**。`life_max == 0` 与 `vmax == 0` 都会被拒绝，所以一个零值描述符表现成"发射器不工作"，既没有画面也没有计数器指向它。
+
+`cgl_emitter_set_desc()` **校验并拒绝**，而不是修补，并且拒绝时**不改变**在用的描述符。每一条拒绝都有一个"贴心"的修补方案，而它产出的画面微妙地不是被要求的那一个，且没有一个能从截图上看出：
+
+| 被拒绝 | 那个会掩盖问题的"修补" |
+|---|---|
+| `life_min == 0` 或 `life_max == 0` | 每个粒子一出生就是死的 |
+| `life_max < life_min`、`vmax < vmin` | 空区间：有时一个粒子，有时一个都没有 |
+| 负的 `vmin` | 负速度是一个**方向**，而方向是锥角的事——静默地它把慢的那一半云反向 |
+| `DISC` 半径小于 1 | 一个从点发射的圆盘发射器："这个形状怎么没作用" |
+| `size` 不在 1..7 | 绘制器画 0 像素的点，或者一个四十像素宽的"火星" |
+| `drag_shift > 15` | 阻尼一步之内把速度清零 |
+| 色标不是严格升序 | 重复的 `t` 是零宽线段（除零），而重排过的渐变是一张颜色顺序与页面写下时不同的渐变 |
+
+### 24.3 速率与寿命
+
+速率是**每 256 逻辑步发射几个粒子**，由分数累加器兑现：
+
+```
+acc += rate;  n = acc >> 8;  acc &= 255;
+```
+
+256 是每步一个，64 是每四步一个，0 是"龙头关了"（已经在外面的粒子继续飞、继续变老，这才像关掉一个龙头）。速率**在平均意义上精确**——64/256 走十六步恰好是四个粒子，而不是"大概每三四步一个"——而这份精确正是重点：会抖的速率就是会闪的火。
+
+`cgl_emitter_emit(e, n)` 是旁边的显式形式，两者并不重复：速率是一个**源**，爆发是一个**事件**（"按钮被按下了，朝手指方向抛十二个粒子"）。爆发的粒子是**被放置**而不是被积分的，所以绘制它们的那一帧就画在爆发点上。
+
+步进顺序由此而来，而且值得写下来，因为它**不是**那个显然的顺序：
+
+1. **模拟**已经存在的粒子——阻尼、加速度、移动、碰撞、变老、清除；
+2. 用累加器**生成**新粒子。
+
+先模拟后生成意味着这一步出生的粒子在绘制时正坐在出生点上、生命是满的（在同一步里就积分它，会在它被看见之前先把它移走）；也意味着第 1 步里某个粒子死亡腾出的槽位在第 2 步对速率可用——于是一个**刚好装满**的池会以**恰好**的速率运行，而不是每隔一次生成就丢一个。
+
+粒子存 `life`（剩余步数）与 `span`（出生时的步数）。年龄于是就是 `span - life`，所以渐变不需要第三个字段，而进度是
+
+```
+t = (span - life) * 255 / (span - 1)
+```
+
+分母是 **`span - 1` 而不是 `span`**。这正让最后一个存活步恰好落在 255 上；用 `span` 会落在 254，于是一条淡出到零的渐变会在 0.4% 不透明度上死亡——对长寿命粒子是 20%。"它淡得差不多了，然后啪地一下没了"这种反馈，没有人会把它联系到一个分母上。
+
+### 24.4 随生命变化的颜色渐变
+
+一条渐变最多 `CGL_EMITTER_RAMP_STOPS`（4）个色标，每个是 `(t, 颜色, alpha_q8)`，按 `t` 升序走；越过最后一个色标后，最后一个色标会**保持**（一条在 t = 200 结束的渐变，在最后五分之一里是平的，这就是"烟到现在已经是灰的了"的意思——若回绕到第一个色标，就相当于在粒子临死前把它重新点亮）。`alpha_q8` 是框架自己的 0..256 Q8 不透明度，也就是 `cgl_canvas_fill_rect_blend_q8()` 说的那个，所以"这个粒子 40% 不透明"就是数字 102，不是第二套标尺。
+
+插值是**逐通道**的，而且这不是风格问题。RGB565 把三个字段打包进一个 `uint16_t`，字段之间没有进位空间，所以对**打包字**插值会把它们混在一起：一条红→蓝渐变在中点会得到一个**为 32 的绿通道**，而正确答案是 0，因为两个端点的差值跨过了字段边界。这与 23.3 记录的"打包式盒式模糊求平均"（那里模糊**造出**了墨）是同一类失败，而它被一条**零容差**的断言钉住。
+
+### 24.5 碰撞与回调
+
+```c
+void cgl_emitter_set_collider(cgl_emitter_t *e, cgl_emitter_box_t box, uint8_t mode,
+                              uint16_t restitution_q8);
+void cgl_emitter_set_collide_cb(cgl_emitter_t *e, cgl_emitter_collide_fn fn, void *ctx);
+
+uint8_t fn(void *ctx, cgl_emitter_particle_t *p, uint8_t tag);   /* 回调 */
+```
+
+**一个**轴对齐区域、三种模式、四种答复。区域之所以存在，是因为"粒子会落到什么东西上"占了九成用法，而且让**引擎**做包含测试意味着附近没有东西时回调根本不会被调到——常见情形零代价。
+
+| 模式 | 没有回调时 | 有回调时 |
+|---|---|---|
+| `OFF` | 什么都不测 | —— |
+| `SOLID` | 引擎按粒子进来的那个面反射速度，乘上 `restitution_q8` | 由回调决定；返回 `BOUNCE` 就得到引擎的解析 |
+| `TRIGGER` | 只把穿越计一次数，别的什么都不做（"我的烟到底有没有到通风口"变成一个数字） | 由回调决定；区域自己从不移动粒子，但回调可以改写它的速度（一片风区） |
+
+回调的四种答复是 `IGNORE`（放它继续——在 `TRIGGER` 模式下**唯一**表示"下一步再问我一次"的答复，这正是连续场想要的）、`BOUNCE`、`STICK`（直接停住且不再被测试）、`KILL`。`tag` 是发射器的标签，用 `cgl_emitter_set_tag()` 设置、在出生时写进每个粒子，于是一个回调可以同时服务一团火、一股烟和一眼喷泉，还能分辨它们。
+
+关于碰撞解析有三件事值得知道，因为三件都在截图上看不出来：
+
+**面是按运动方向选的，不是按距离近的。** 那个显然的规则——按最近的面反射——恰好在要紧的情形上是错的。考虑一块 8 px 高（128 个 Q12.4 单位）的地板，以及一个以 6 px/步向下、落点中心已深入 64 单位的粒子：那一瞬间最近的面是**底面**（63 单位对 64 单位），于是规则把它**向下**弹出，穿过地板，并让它在地板下面抖。把候选限制在"它可能进来的那些面"（向下运动只可能是从顶面进来的）就让这个选择在任何速度下都正确。`emitter_test` 把粒子恰好放在这个 64/63 的分界上，并且断言的是**哪一侧**，不是公式。
+
+**碰到表面不等于停下来。** 在 `restitution_q8 = 128` 下粒子每次反弹丢掉一半速度，而"1/16 像素每步的一半"永远不是零：一个不会静息的粒子会在它余下的全部生命里在地板上抖。低于一个阈值（24 个 Q12.4 单位，1.5 px/步）粒子被置为静止并打上 `CGL_EMITTER_PF_RESTING`。
+
+**没有连续碰撞检测。** 测试的是新位置的包含关系，一步一步来，所以一步之内走得比区域还厚的粒子可以直接穿过去——一块 4 px 的地板和一颗 16 px/步 的火星正是这种情形。两条出路都只要一行：让区域比最快粒子每步走得还厚，或者调低 `vmax_q4`。扫描式检测会让整个池每步都做一次扫掠，只为一个页面总能靠选个合理速度避开的场景。
+
+**静止**的粒子不再被积分、也不再被碰撞测试，但它**仍然变老**——所以落到地上的火星依然会淡出。可选的剔除盒（`cgl_emitter_set_bounds()`）在碰撞**之前**检查，这一点要紧：一个把边界设成面板、又把地板放在面板正下方的页面，会让每颗火星在落地前一步被清除，而"火星落下来、然后不见了、什么也没说"就只有一行之遥。
+
+### 24.6 绘制器
+
+```c
+uint16_t cgl_emitter_view_draw_band(const cgl_emitter_t *e, cgl_canvas_t *c,
+                                    int16_t band_y0, int16_t band_y1);
+```
+
+每带调用一次，按带的递增顺序。没有深度排序也没有 z 缓冲，因为没有深度：池按顺序画，于是后面的粒子盖住前面的，这正好是爆发想要的。
+
+每个粒子的颜色来自 `cgl_emitter_particle_look()`（用该粒子自己的年龄采样渐变），形状来自 `desc.draw`：
+
+| `draw` | 代价 |
+|---|---|
+| `CGL_EMITTER_DRAW_PIXEL` | 一个混合像素。细雨 |
+| `CGL_EMITTER_DRAW_DOT` | 一个 `size` × `size` 的混合方块。火星 |
+| `CGL_EMITTER_DRAW_GLOW` | 半径 `size` 的柔和圆形光晕，走 `cgl_canvas_disc_soft()`（23.2）。每粒子一次平方根：给几颗余烬用，不是给 128 颗火星用 |
+
+绘制器里有两个决定是承重的。**逐粒子不透明度排除了 `cgl_canvas_dot()` 与 `cgl_canvas_pixel()`**：它们是不透明字节存储，不看画布的墨色不透明度（见 `cgl_canvas.h` 里的字段说明），所以用它们画的淡出是"啪"而不是"淡"。混合的门（`fill_rect_blend_q8`、`pixel_blend_q8`、`disc_soft`）把不透明度作为**参数**接收，因此没有需要逐粒子设置和恢复的画布状态。而一个四舍五入后不透明度为 **0** 的粒子会被**整 个跳过**，这正是"末色标 alpha 为 0"成为真正淡出、而不是淡出加一次背景色写入的原因。
+
+带剔除的余量是粒子自身的触及范围，而不是零：一个 3 px 点它的中心在带上方一行时，仍有一行落在带里，丢掉它就会每隔 `CGL_CFG_BAND_H` 行留下一条缝——粒子绘制器曾经交付出这个缺陷，而 `emitter_test` 把它的两半都钉住了（跨界的点会被画，隔着三行的点不会被画）。
+
+### 24.7 `cgl_particles` 与 `cgl_emitter` 怎么选
+
+| 你想要 | 用什么 |
+|---|---|
+| 火焰、烟雾、火星、按压波纹、法术特效 | `cgl_emitter` |
+| 事件触发、从某个 UI 元件抛出几个粒子 | `cgl_emitter_emit()` |
+| 粒子会落在地板上、会点亮按钮、会对任何东西做出反应 | `cgl_emitter` + 碰撞区域（若答复不只是"反弹"再加回调） |
+| 粒子颜色随年龄变化 | `cgl_emitter`（逐粒子渐变） |
+| 一台**环绕**相机看一团冻结的 3D 模型粒子云 | `cgl_particles` |
+| 需要近处粒子遮挡远处粒子的深度排序云 | `cgl_particles` |
+| 一帧里 500 个粒子，并带按回合覆盖的存储 | `cgl_particles` |
+| 1/256 px 的亚像素相机运动 | `cgl_particles`（Q8.8）——发射器的 1/16 px 对粒子足够，对相机不够 |
+
+### 24.8 开销
+
+| | 参考配置 |
+|---|---|
+| 池 | `CGL_EMITTER_MAX = 128` 个粒子 × 16 B = **2048 B**，放在调用者存储上（`cgl_emitter_storage_t`） |
+| 每个发射器，在池之上 | 描述符（约 100 B，大头是渐变表）、碰撞区域、累加器与七个计数器 |
+| 模块自己持有的静态存储 | **没有** |
+| 该池**不与** `cgl_particles` 共用 | 记录不同、格式不同：16 B 的 Q12.4 屏幕空间 对 12 B 的 Q8.8 世界空间。两个永远不同时存在的效果，可以手动用一个 `union` 覆盖这两个池 |
+| 固件，本仓库的示例 | `cgl_emitter.c` 4030 B text 加 `cgl_emitter_view.c` 344 B，两者都被 `--gc-sections` **完整丢弃**（链接后 0 个符号残留），因为示例没有调用它们：除非应用索要，这个效果代价为**零字节** |
+
+---
+
+## 25. 物理扩展：世界自己的时钟与距离约束
+
+`cgl_phys2d` 那一节（15.3）讲的是**一个世界里有什么**：刚体、2.5D 竖直轴，以及把位置交给 `cgl_iso2d` 的那座桥。本章讲的是这个模块后来长出来的两样东西，而它们都不是关于某个刚体、而是关于**整个世界**的：
+
+* **世界级的时间缩放**——世界可以被整体放慢、乃至停下，且是以整个子步为单位；
+* **距离约束**——两个刚体可以被绑在一起，用弹簧（力）或者用连杆（位置求解）。
+
+两者都是可选的，两者不用时都零代价，这是本模块一贯的规矩。
+
+### 25.1 世界有自己的时钟
+
+`cgl_clock`（第 12 章）是框架唯一的时钟，它已经回答了"这一帧要跑几个固定逻辑步"。所以第二个时钟需要一个理由。
+
+理由是这个模块**不依赖框架**。`cgl_phys2d.c` 只包含 `<stdint.h>`、`<stdbool.h>`，别无其他；它全部的承诺就是能与另一套工具链并存，甚至不配任何 UI 工具也能用（15.2 节，以及 15.8 的独立构建）。一个要向 `cgl_clock` 打听"现在有多慢"的世界，在第一行就违背了这个承诺。
+
+两个时钟回答的问题也不同，而这个差别不是学究式的。`cgl_clock` 调度的是**帧**：它拥有 dt、步数、FPS 窗口与补间时域。而世界的时间缩放是**那个世界**的属性——背景世界可以继续跑，而前景世界冻结，这正是"子弹时间"真正需要的形状，一个全局时钟表达不了。
+
+**两个入口，以及为什么不能只有一个**
+
+| API | 含义 |
+|---|---|
+| `void cgl_phys2d_step(cgl_phys2d_t *w)` | 恰好一个仿真**子步**。忽略时间缩放 |
+| `uint8_t cgl_phys2d_advance(cgl_phys2d_t *w)` | 一**帧**被缩放的时间：喂累加器并跑 0 或 1 个子步。返回真正跑了几个 |
+
+那个看起来更整洁的设计——让 `step()` 自己变成被闸门控制的那一个——恰恰是会弄坏东西的那一个。模块的其余部分都建立在**"一次调用 = 一次积分"**之上：`cgl_bounce_pre_step()` / `cgl_phys2d_step()` / `cgl_bounce_post_step()` 是被写进文档的顺序（见 `ext/cgl_bounce.h`），`cgl_debris` 也是围绕同一份契约写的——重力与墙之所以在模块**外面**，正是这个原因。如果 `step()` 可以跑零次，那么"每帧施一次重力、积分器每两帧跑一次"就不是半速，而是**双倍重力**。要让"一次调用、一次积分"字面上为真，再外加一个缩放，就只能有第二个入口。
+
+由此得到的实用规则：
+
+* 每帧的工作**全都在模块内部**的世界（碰撞、起飞、约束），用 `advance()` 推进；
+* 把**自己的**每步工作包在积分外面的调用者（重力球、碎裂场景），继续调用 `step()` 并自己持有累加器——模块不可能知道外面包了一层。这个模式的参考实现是子弹时间页面对 `cgl_particles` 的做法（`examples/common/App/app_page_bullet.c`，以及 15.5 节）。
+
+### 25.2 累加器
+
+```c
+accum += scale;                       /* 每帧一次，Q8 */
+while (accum >= 256) { accum -= 256; step(); }
+```
+
+缩放是 **Q8**，并且**在 256 处闭合**：`cgl_phys2d_set_time_scale()` 会把超过实时的值钳制住并计数。这是一个慢动作旋钮，不是快进旋钮——超过实时的缩放会让一帧跑不止一个子步，本章里每一句"一帧一次积分"都会跟着失效。正因为闭合，这个循环**最多跑一次**，这才使默认情形恰好就是一次 `step()`。
+
+它换来了什么（全部由 `phys2d_time_test` 断言）：
+
+| 性质 | 为什么重要 |
+|---|---|
+| 缩放 `s` 跑 `F` 帧后，恰好跑了 `s*F/256` 个子步 | 累加器是整数的，所以长期速率**就是**这个缩放，没有漂移。128 的模式是 1,0,1,0；200 是 0,1,1,1,0——测试检查的就是这个手写模式，所以它不是"同一个公式算两遍" |
+| 256 档时，`advance()` 与 `step()` **逐字节相同** | 200 帧碰撞场景，用 `memcmp` 比较。正是这一点让页面可以在一处换成另一处而不必重新调参，也是"默认是实时而不是关闭"的原因 |
+| 0 档时，世界与"从未步进过"逐字节相同 | 而且 `step` 不动，于是 `cgl_iso2d` 的每步戳记不变，冻结的场景不会每帧被重排 43 次 |
+| 位置严格跟随子步数 | 根本不存在小数位置：半速下 100 帧恰好让刚体移动 `50 * vx` |
+
+**`cgl_phys2d_reset()` 会把累加器归零，并把缩放设回实时。** 前半句是子弹时间页面自己的教训（跨重建携带下来的余数会让新一轮从"半步提前"开始）；后半句关于一个事实：世界没有独立的初始化函数。`0` 已经表示"冻结"，所以一个放着不管的 reset 会让零初始化的静态世界在 reset 之后推进时纹丝不动，而代码里没有任何东西说明原因。`cgl_clock_reset()` 保留自己的配置，是因为那份配置是在 `cgl_clock_init()` 里选的；`cgl_phys2d_reset()` 同时兼任那两个函数，所以它也得做出选择。
+
+### 25.3 软弹簧
+
+约束是**一对**刚体的事，而世界已经有了一对刚体所需的两样东西：带稳定索引的池，以及一个知道"什么是运动学刚体"的位置修正。缺的只是"对的清单"——所以 `cgl_phys2d_spring_t` 就只加了这一件事（10 字节，池是 `CGL_PHYS2D_MAX_SPRINGS`，默认 0）。
+
+它在步进中的位置不是随便放的：
+
+```
+软弹簧（力） -> 积分 -> 粗筛 -> 接触求解 -> 约束（连杆） -> 起飞
+```
+
+软弹簧在**积分器读取速度之前**改速度——弹簧是加速度，而这一步用与文件里其他所有东西相同的半隐式欧拉顺序把它积分进去。刚性连杆在**接触求解之后**改位置，因为位置投影必须看到这一步的最终位置；这也顺带让连杆在它被求解的那一步里胜过碰撞。
+
+**前言里的三个选择**
+
+* **`d2 == 0` 被跳过，而不是强行给一个轴。** 接触求解器对重合的圆**确实**会取 `(1,0)`，因为两个重叠的刚体必须被分开。而零长度弹簧没有可拉的方向，硬造一个会让一个良构场景的头几帧取决于某个平局规则。约束允许有未定义情形；接触不允许。
+* **`err == 0` 时什么都不碰**——正是这一点让测试可以断言"已满足的约束是逐字节的 no-op"。
+* **按逆质量分配，且第二份是"相减"而不是"再除一次"。** 两次截断除法未必加起来等于总量，于是相对运动会取决于分配的舍入：同一个弹簧会因为远端恰好是锚点还是另一个刚体而表现不同，而刚性连杆会每几步爬移一个单位。先算第一份、给第二端 `总量 - 第一份`，代价是一次除法而不是两次，并且让相对变化**恰好**是所要求的量。
+
+**"弹簧爆炸"从哪儿来。** 软弹簧是一个显式力，被和其他一切相同的辛欧拉步积分，所以它的稳定性是那个积分器的事实。以 `s` 为拉伸量、`v` 为相对法向速度，`v += k*s` 然后 `s += v` 得到
+
+```
+s(n+2) + (k - 2)*s(n+1) + s(n) = 0
+```
+
+其根在 `0 <= k <= 4` 时模恰好为 1。换算到本字段的单位（`k = k_q8 / 256`）：
+
+```
+k_q8 <= 1024        (4.0)
+```
+
+而且锚点端与双动态端是**同一个**界，原因恰恰是上面那个逆质量分配：`k_q8` 命名的是**约束**的刚度，而不是这一对的约化质量。越过这个界，振荡会一直增大直到 `cgl_phys2d__clamp()` 逐分量接住它——而那并不算救回来，只是把"爆炸"变成"刚体被钉在每步 8 px"。超过约 1024 之后，诚实的答案是 `CGL_PHYS2D_SPRING_RIGID`：不可伸长的连杆是位置问题，不是刚力问题。
+
+**一条由测试找出来的边界。** 上面的等价性只有在**速度上限之下**才精确。`CGL_PHYS2D_MAX_VELOCITY` 约束的是每个**刚体**，而双体弹簧把同一个相对速度一分为二，于是它的相对余量是锚点端的两倍。因此 `phys2d_spring_test` 会追踪峰值速度并断言没有任何刚体触到上限——这把"逐字节相同"变成一个带受检前提的断言，而不是一个只在有时候成立的断言。
+
+### 25.4 刚性连杆
+
+`CGL_PHYS2D_SPRING_RIGID` 用位置投影取代力，此时 `k_q8` / `damp_q8` 根本不读。刚性连杆是**两条**陈述，不是一条：
+
+1. 距离**就是**静止长度——一次松弛沿连杆按逆质量份量移动两端；
+2. 沿连杆方向的**相对速度为零**——形状与完全非弹性接触相同，只是沿着连杆而不是沿接触法向。
+
+只解第一条，正是让"刚性连杆"表现得像没有轨道的轨道的那处错误：给刚体一个侧向速度，位置投影会把它带向外侧，速度最终变成径向，刚体就老老实实停在自己的臂端。两条都解，连杆就是一只**摆**——实测：40 px 连杆配 2 px/步切向速度，400 步里半径保持在 2 px 之内，并且扫过一整圈，即它真的在绕、半径也没有蠕变。
+
+刻意只做一次松弛。迭代到收敛需要容差、循环上界，以及关于"不收敛怎么办"的交代，而这个模块每一步的全部预算只有几百微秒。后果被明说出来而不是藏起来：连杆在每步结束时成立，而第三个刚体压在某一端上，可能在下一步又把它顶离静止长度。
+
+由于位置求解跑在接触求解**之后**，连杆**在它被求解的那一步里胜过碰撞**——`phys2d_spring_test` 把一个第三个刚体正好放在被连杆连着的刚体上，然后断言这一步结束时连杆是满足的。
+
+### 25.5 连杆能搭什么、不能搭什么
+
+**哑铃。** 两个刚体用刚性连杆相连，是这个纯圆盘世界最接近胶囊的东西：两个圆盘，圆心距离恒定，各自独立碰撞。
+
+**拖拽到指针。** 这里没有"抓住"（grab）API，也不需要：从被抓住的刚体到**一个由你把位置设成指针的运动学锚点**的弹簧就是标准做法，只有三行，而且给出了让拖拽有物理感的滞后与过冲。锚点和别的刚体一样（`CGL_PHYS2D_FLAG_KINEMATIC`），所以它不接收冲量，约束机制也不需要知道任何新东西。
+
+**哑铃不是胶囊。** 胶囊体是沿**整条长度**碰撞的，而两个用连杆连着的圆盘只在两端碰撞，所以这样搭出来的"胶囊"对短粗的是精确的，对细长的会漏掉中段。这正是第 26 章要解决的问题——两章值得连起来读，因为解法不是"更好的粗筛"，而是看出障碍物本来就不该是一个刚体。
+
+### 25.6 开销
+
+| | 参考配置 |
+|---|---|
+| 约束池，**默认（`CGL_PHYS2D_MAX_SPRINGS == 0`）** | **0 字节。** 数组、那个 pass 与辅助函数全在 `#if` 里，所以 `cgl_phys2d_step()` 编译出**逐字节相同的指令序列**（用反汇编与上一版逐条比对过） |
+| 每条约束 | `sizeof(cgl_phys2d_spring_t)` = **10 字节**，池装 `N` 条时 `cgl_phys2d_t` 增加 `10*N + 2` 字节 |
+| 两个可观测计数器 | **无条件占 8 字节 `.bss`**——默认构建唯一付出的代价。在随附的 STM32G431 示例上实测：`.text` 73536（**不变**）、`.data` 16（不变）、`.bss` 32680 -> **32688**（第 28 章把同一个镜像挪到了 `.text` 75180 / `.data` 16 / `.bss` 32720，见 28.5） |
+| 约束**代码**（池启用时） | Cortex-M4 上 `-Os` 时 `cgl_phys2d.o` 的 `.text` 从 1386 长到 2230 字节：那个 pass、分配辅助、校验与 API 合计约 **840 字节** |
+| 整个特性不被使用时 | 0 字节 text：新 API 符号被 `--gc-sections` 丢弃，这正是 `.text` 停在 73536 不变的原因 |
+| 在随附的 G431 构建上启用 8 条约束 | **链接不过**：`region 'RAM' overflowed by 16 bytes`。参考 MCU 还剩 80 字节 RAM，而池要 84。这不是需要绕开的缺陷，而是"为什么默认是 0"的答案：想要约束的工程必须先去腾 RAM（`CGL_PHYS2D_MAX_BODIES`、`CGL_PARTICLES_MAX`、`CGL_CFG_BAND_H` 是三个杠杆，按痛苦程度排序） |
+
+模块对新特性的既定规矩是"不用就零代价"，不妨把本章守住的是哪一半说清楚：**代码**不用时是 0 字节（是实测，不是宣称），而**两个计数器无论有没有人来问都是 8 字节**。这是"每个静默失败都要配一个可观测计数器"那条规矩的价钱，而且只付一次，不是每个特性付一次。
+
+---
+
+## 26. 静态胶囊：从不进入粗筛的墙
+
+第 25 章收尾在那个世界给不出的形状上：真正的胶囊体——沿整条长度碰撞的那种。25.5 节给了理由，而且那是个真理由——粗筛把一个刚体登记在**恰好一个** 8 px 单元里，而跨若干单元的线段会在每个共享单元里被提交给窄相位一次，5 邻域前向扫描没有表达"去重"的办法。
+
+出路不是更好的扫描。是看出网格存在的意义是让**刚体**互相找到，而障碍物根本不是来找东西的那一类。一个关卡只有几堵墙，不是五百堵，所以胶囊**根本不是一个刚体**：它是第二个、很小的静态形状池，它的 pass 是一个带精确 AABB 剔除的刚体循环。重复问题没有被解决——它不再存在。
+
+### 26.1 为什么胶囊不是刚体
+
+两个理由，而且都是结构性的，而不是"这样写更省事"：
+
+1. **它需要一个它给不出的旋转。** 这里的刚体惯量为无穷——它们永不旋转（`cgl_phys2d.h` 开头就写着）。因此被偏心击中的**动态**胶囊没有任何角响应可给，它只会变成一个碰撞体积很怪的圆。**按构造就是静态**的胶囊，才是这个世界能诚实地给出的形状。
+2. **它进不了网格**——就是上面那一段。这个旋钮自己的文档把它称作"一个关卡的墙"而不是"可以长大的预算"，正是因为那个 pass 对每个胶囊是 `O(刚体数)`：几个是白送的，一百个说明这个设计需要另一个引擎。
+
+离开网格换来的是一条性质，而不只是省了点开销：圆盘/胶囊这一对每一步被提交给窄相位**恰好一次**，完全不需要任何去重记账，因为一个刚体只活在一个单元里，而那个 pass 对每个胶囊只访问它一次。它换来的另一件事在这个规模的项目里更重要：**现有粗筛、它那 8 px 单元调参、以及 `cgl_phys2d.h` 里那几条参考几何 `_Static_assert` 闸门，一个字节都不用改。** 一个逼你重新推导调参的特性，就是一个重新调过整个仿真的特性。
+
+### 26.2 三个最近特征，以及为什么"垂足"从来不算出来
+
+一个点到一条线段上最近的那一点，只可能是三样东西之一，而它是哪一样决定了接触法向：
+
+| 刚体在线段上的投影位置 | 最近特征 | 法向 |
+|---|---|---|
+| 在 P0 之前（`dot <= 0`） | 端帽 | 从 P0 指向刚体（一次圆盘接触） |
+| 在 P1 之后（`dot >= len2`） | 另一端端帽 | 从 P1 指向刚体 |
+| 在两者之间 | 内部 | 线段**自己的垂线** |
+
+只有第三种情形需要投影，而值得留意的是它**不需要**什么：垂足的**位置**。一次接触只需要一个方向和一个深度，别的都不要，所以 `cgl_phys2d__capsule_hit()` 里的代码从不构造 `p0 + t*(p1-p0)`。这不是微优化——在 Q12.4 里那个比例 `t` 要用 `int32_t` 算 `dot * 256`，**任何长于约 180 px 的线段都会溢出**，也就是每一堵全宽的墙都会。对内部接触来说法向**就是**那条垂线，所以代码直接从叉积取（`cross = dx*py - dy*px`，它的符号同时说明刚体在线段的哪一侧），深度取 `|cross| / len`。两个量都不需要那个投影点就能拿到，因此几何是精确的，而不是被一个 Q8 单位向量round 过一道。
+
+长度为零的线段**不是**需要拒绝的退化情形：它就是半径 `r` 的圆，也正是传 `P1 == P0` 的调用者要的东西；它落在端帽那条路径里，两端同点，所以除了"不要除以 `len`"之外不需要任何专门的代码。
+
+### 26.3 一堵墙在数值上就是一个运动学圆
+
+`phys2d_capsule_test` 断言：`P1 == P0` 的胶囊与同半径的 `CGL_PHYS2D_FLAG_KINEMATIC` 圆盘，跑 60 步后刚体**逐字节相同**。这是一条很强的断言——它说的是墙体路径与先前已经测过的圆盘求解器**按冲量逐条对得上**——而让它成立，要求把冲量写成接触求解器自己的冲量式（`j = -vn`，`inv_sum == 256`），而不是代数等价的 `v -= (vn * n) >> 8`。
+
+两者在 `vn * n` 不是 256 的整数倍时差一个 Q12.4 单位，因为算术右移是向负无穷取整的，而每步一个单位**并不**可忽略：它会累积成肉眼可见的不同轨迹。第一次跑这条测试就是因为这个原因失败的——这正是把结论写成断言而不是写成注释的理由。
+
+同一个 pass 里还有两个较小的判断：
+
+- **位置推出在所有位置求解器里排最后**（在接触求解与刚性连杆之后），因为"刚体明显陷在墙里"是观者一眼就看得见的瑕疵，所以让墙说了算。代价是文档里那条"只做一轮松弛"的取舍：被墙顶了一下的刚性连杆会被拉长，直到下一步。
+- **运动学刚体被跳过，而不是"求解了但没效果"。** 推出是按逆质量分配的，而运动学刚体的逆质量是 0，所以它本来也不会动；跳过用一行说清了**为什么**——破墙球穿过墙，因为它是那个"破"字——同时把两个最重的刚体挡在内循环外面。
+
+### 26.4 它能搭什么、不能搭什么
+
+**墙、挡板、赛道分隔、俯视图里的斜坡。** 任何形状是"一条粗线"、而关卡不打算让它动的东西。测试套件对此的最后一句话是：四段胶囊围成的封闭盒子把十二个刚体关住 600 步，而"任何一步结束时都没有刚体在墙里"这条不变量是**每一步**都查的，不是只在最后查。
+
+**会动的障碍。** 把它的两个端点重新设一遍；下一步就会读到新姿态，并把此刻被它盖住的东西推出去。那是**位置**搬运：它把刚体推开，但不会把自己的速度传出去，因为胶囊没有速度可传（它不是刚体，求解器也从来见不到它的速度）。需要冲量传递的调用者想要的是一个运动的**球**，不是一堵运动的墙。
+
+**没有胶囊与胶囊之间的接触。** 两堵墙碰不到一起，pass 也不去找：它们是静态的，它们之间的接触没有任何东西可解。
+
+**没有 z。** 和本模块里其他接触一样，障碍活在 XY 平面里，不理会 2.5D 高度。胶囊是俯视图上的障碍物。
+
+### 26.5 开销
+
+| | 参考配置 |
+|---|---|
+| 胶囊池，**默认（`CGL_PHYS2D_MAX_CAPSULES == 0`）** | **链接时 0 字节。** 在随附的 STM32G431 示例上实测：`.text` 73536、`.data` 16、`.bss` 32688（第 28 章把同一个镜像挪到了 `.text` 75180 / `.data` 16 / `.bss` 32720，见 28.5）——和第 25 章收尾时的那三个数完全相同。比弹簧那一例更强：示例里没有任何代码调胶囊 API，所以 `--gc-sections` 把 **API 函数连同那个拒绝计数器一起**丢掉了（两者都出现在链接器 map 的*被丢弃输入节*清单里） |
+| 每个胶囊 | `sizeof(cgl_phys2d_capsule_t)` = **10 字节**，池装 `N` 个时 `cgl_phys2d_t` 增加 `10*N + 2` 字节 |
+| **目标文件**里的 API 桩（两种配置都有） | 相对 `HEAD`，`cgl_phys2d.o` 的 `.text` 从 1200 长到 1446 字节，`.bss` 多了 12 字节（三个计数器）。这些就是"拒绝并计数"的函数体，如果调用者真的调了 API，链接进去的就是它们 |
+| 池启用时的胶囊**代码** | Cortex-M4（`-Os`）：`cgl_phys2d.o` 的 `.text` 从 1446 长到 **2362** 字节（`+916`），其中 `cgl_phys2d_step()` 自己从 1096 长到 **1512**（`+416`：那个 pass 与窄相位被内联进去了），API、校验与接触辅助合计 **476** 字节 |
+| 在随附的 G431 构建上启用 6 个胶囊 | 能链接：`.text` 74196、`.bss` 32752——只剩 16 字节 RAM |
+| 启用 8 个胶囊 | **链接不过**：`region 'RAM' overflowed by 16 bytes`（和 8 条弹簧是同样的 16 字节；两个池都要 82） |
+| 池为 0 时的 `cgl_phys2d_step()` | 与 `HEAD` **逐字节相同**：`.text$cgl_phys2d_step` 节的 1840 字节，逐字节比对过 |
+
+最后一行才是模块那条规矩真正在说的事，而且它是在目标文件层面查出来的，不是论证出来的：池为 0 时这个 step 的机器码一个指令都没动。这个特性对有 RAM 余量的板子是可用的（上面那条 6 个胶囊的实测说明了到底余多少），而对随附的这块板子代价为零。
+
+---
+
+## 27. 图标与列表：最后两个控件
+
+有了 `cgl_icon` 与 `cgl_list`，框架的控件集就齐了：参考应用画的一切，要么是基于图元的控件（`cgl_panel`、`cgl_label`、`cgl_bar`、`cgl_arc`、`cgl_watch`），要么是六个接收输入的控件之一（`cgl_button`、`cgl_slider`、`cgl_toggle`、`cgl_touch`，以及这两个）。两者各自回答的是前五个没有问过的一个问题，而两个答案都是关于**数据住在哪里**。
+
+### 27.1 图标是掩码，不是位图
+
+这里没有放图像资源的空间，也没有放它的地方：320x172 的 RGB565 屏是 110 KB，而参考 MCU 全部 RAM 只有 32 KB。所以图标是一张 **1 位掩码**——每像素一位，16x16 的字形只占 32 字节 flash——颜色来自控件。这正是一个资源既能当深色栏上的白色图标、又能当禁用行上的灰色图标的原因，也是 `cgl_icon_t` 有的是 `fg` 而不是调色板的原因。
+
+存储约定**就是字体的那套**，刻意且逐字一致（第 17 章）：`byte = row * bytes_per_row + column / 8`，并且**每个字节的 bit 0 是最左边那个像素**。不另发明一种布局有两个理由：一个烘焙器和一个读取器同时服务两者；而一个已经有 8x8 字形表的工程可以直接拿它当图标用，不需要做任何转换。
+
+缩放是"每个掩码像素占整数个像素"，而且**没有重采样**。把 1 位掩码平滑放大必须凭空造出资源里并不存在的灰阶，而这个框架对"软边"的答案是基于几何的 `cgl_blur` 家族（第 23 章），不是一个重采样器。放大后的图标代价是**每个被置位的比特**填一个实心方块，所以它的开销与墨量成正比——一个几乎空白的字形放大 8 倍很便宜，一个实心的不便宜，而 `CGL_CFG_ICON_MAX_SCALE` 把这个范围关上了。超出范围的缩放会被**拒绝并计数**，而不是被钳制：传 0 的调用者想要的是"看不见"，那是 `cgl_widget_set_visible()`，把它悄悄变成 1 会让一个笔误看起来像一个特性。
+
+光栅器作为 `cgl_icon_draw_mask()` 公开。这不是顺手为之：`cgl_list` 会在它自己拥有的行里画一张掩码，而不是每行都挂一个 `cgl_icon_t`（200 个条目的列表不该需要 200 个控件），而一个自己排版的东西不该被逼着重新推导比特序。它和 `cgl_canvas_pixel_blend_q8()` 是同一个道理——那个被公开也是出于同样的理由。
+
+### 27.2 列表的条目不属于列表
+
+`cgl_button_t` 自带标题（每个按钮 `CGL_CFG_BUTTON_MAX_TEXT` 字节 RAM），因为按钮的文字是按钮的属性。列表的行不是：设置列表是 flash 里的常量表，文件列表是运行期构造的。所以 `cgl_list_t` 只持有 `const cgl_list_item_t *items` 与一个计数——**每行 0 字节条目存储**——而 `static const cgl_list_item_t SETTINGS[] = { { "亮度", &ICON_SUN }, ... };` 的代价就是那些标签加一个指针，仅此而已。推论是 `cgl_button` 里渐变指针早就遵守的那条规矩：**数组必须比列表活得久**。
+
+条目集变化的两种情形被区别对待，而这个区别很重要：
+
+| | |
+|---|---|
+| `cgl_list_set_items(l, items, count)` 传**更短**的列表 | 把游标与视图**钳制**回范围内。刷新后行数变少是正常事，而每次刷新都把游标弹回顶部正是这要避免的缺陷。钳制不是拒绝：没有人要求一件做不到的事 |
+| 传 **NULL** 数组而 count 非零 | **拒绝并计数**。"没有行"和"忘了传行"是两句不同的话，而 `count == 0` 才是说前一句的方式 |
+
+### 27.3 它按整行滚动
+
+`first` 是条目下标，不是像素偏移。像素偏移需要每一行都以小数位置重画、每一行的矩形都重新裁剪，而这是一个带高只有四行的渲染器——它还需要一个补间来避免看起来像跳变，于是"半滚状态"就成了页面能观察到的一种状态。整行滚动是**精确的**：`first` 一变，列表就被画在行高的整数倍处，永远如此，而且没有补间可以发表意见（`update` 是 NULL）。
+
+拖动依然感觉连续，因为手指的行程是按**像素**累积的，只有商被用上：一个行高的行程就显示为一行位移，不管它是被多少次小移动送进来的。而可见行数是 `ceil(height / row_h)`，不是 `floor`——60 px 的 frame 装 16 px 的行，显示三整行加第四行的 12 px，而那个第四行**是**够得到的（它是被裁掉，不是不存在）。把它四舍五入掉，就会让列表拒绝滚到一行"用户已经能看到它的顶部"的行。
+
+`cgl_list_select()` 只滚动**刚好能让该行可见**的量，而这正是让上下键走列表保持安静的性质：游标在窗口内时视图不动，走到边缘时正好走一行。测试用精确数字把这两半都断言了。
+
+### 27.4 一个手势，两个意思
+
+触摸列表必须回答"用户是选中了这一行还是滚动了列表"，而一根手指用同一个手势做两件事。规则是按钮那条规则加一条附加款：
+
+- 游标跟着手指**按下**走，而不是跟着抬起。只在抬起时反应的列表，在手指按着的那约 80 ms 里读起来是"这一下没点上"——这就是"活的列表"和"不活的列表"的全部差别；
+- `on_select` 在**抬起**时触发，而且只在手指留在按下时那一行内、**并且**总纵向行程不超过半行时触发。
+
+所以滚动永远不会选中任何东西，而一个挪了两像素的点按依然算数。注意这两个阈值之间刻意留出的空隙：**视图**要一行行程才动，而**选中**在半行就被取消，所以两者之间手指已经表态要滚动、画面却还没动。这是对的——画面在手指挣得一行时移动，选中在手指表明意图时取消。
+
+同一个 pass 里还有两个较小的判断：拖动在列表两端**钳制**并在手指回来时恢复，因为锚点是按下那一刻的滚动位置而不是被钳制后的位置；而 `drag_y` 兼作"按下时是哪一行"，因为一个还没滚动的**手势**不可能改变过 `first`——这正是这套仲裁不需要第二个字段的原因。
+
+### 27.5 按键是页面的事，触摸是控件的事
+
+框架没有键码。`cgl_event_t::key` 是一个裸下标（"单键板上恒为 0"），下标 3 是什么意思由板级移植层和页面决定。为了让列表看起来自洽而在这里发明一个 `CGL_KEY_UP`，等于把某块板的键位图放进框架——而把 `CGL_EV_KEY_DOWN`/`KEY_UP`（它们的意思是**同一个键**的按下与抬起）重载成"下移/上移"，会让单 OK 键的板子坏掉：那个列表会在每次按键时移动。
+
+所以列表**完全不消费按键事件**（测试断言一次 `KEY_DOWN` 原样返回未被处理），转而提供三个函数，由页面在自己的 `on_event` 里调用：
+
+| | |
+|---|---|
+| `cgl_list_move(l, ±1)` | 下移/上移一行；没有游标的列表先认领一个，所以第一次按下落在某一行上，而不是落空 |
+| `cgl_list_move_page(l, ±1)` | 一屏，用 `cgl_list_visible_count()`——这正是那个函数是公开的原因 |
+| `cgl_list_activate(l)` | "用户按了 OK"：为当前游标触发 `on_select` |
+
+因此 `focused` 存在是因为**外观**，不是因为输入：聚焦的列表把游标画成实心条，未聚焦的按框架自己的"半程混合"朝普通行淡化——就像桌面列表在窗口失活时把选中项变灰。这与 `cgl_button` 说"焦点标志归页面管"时描述的是同一套职责划分。
+
+而 `on_select` 属于用户，和 `cgl_slider` 的 `on_change` 完全一样：`cgl_list_select()` 从不触发它，`cgl_list_activate()` 总是触发。一个在进入时恢复上次选中项的页面，绝不该让自己的处理器因为"恢复状态"这个副作用而跳到别处去。
+
+### 27.6 开销
+
+| | 参考配置 |
+|---|---|
+| `sizeof(cgl_icon_t)` | 每个图标控件 **104 字节** RAM（其中 48 是 `cgl_widget_t` 基类） |
+| 一张图标**掩码** | `width * ceil(height / 8)` 字节，在 **flash** 里——16x16 的字形是 32 字节。任意多个控件共享，不做任何拷贝 |
+| `sizeof(cgl_list_t)` | 每个列表 **160 字节**，**与它有多少行无关**：行是调用者的数组 |
+| 一个列表**条目** | `sizeof(cgl_list_item_t)` 在 32 位目标上是 8 字节（一个文字指针加一个可选掩码指针）；表写成 `static const` 就在 flash 里 |
+| **代码**，Cortex-M4（`-Os`、`-ffunction-sections`） | `cgl_icon.o` 689 字节 `.text`，`cgl_list.o` **2413** 字节——列表是框架里第二大的控件（仅次于 `cgl_watch`），因为行排版、滚动条算术与触摸仲裁都在它里面 |
+| 整个特性不被使用时 | 0 字节：参考应用里没有任何代码调这两个控件，所以 `--gc-sections` 把它们连同 `cgl_icon_rejected()` / `cgl_list_rejected()` 一起丢掉。在随附的 STM32G431 示例上实测：`.text` 73536、`.data` 16、`.bss` 32688（第 28 章把同一个镜像挪到了 `.text` 75180 / `.data` 16 / `.bss` 32720，见 28.5）——和第 25、26 章收尾时的三个数完全相同 |
+
+两个计数器，它们遵守的是**模块**那条规矩而不是控件那条：`cgl_icon_rejected()` 与 `cgl_list_rejected()` 就是"我的控件把我忽略了"这个数——在目标板上，那是一次没人能下断点的按键。
+
+---
+
+## 28. 组合转场、转场中途反向、演示页，以及帧预算的一次实测
+
+### 28.1 转场是一个描述符，不是一个枚举
+
+十个转场类本来就已经是两个问题的**乘积**——页面往哪个方向动（slide / cover），以及它到
+底动不动、还是发生形变（genie / S / fade）——而每加一句"顺便再淡一下"都会把这个乘积再
+乘一次。六种运动乘两种淡出就是六个新 `cgl_trans_t`、六个新 `duration_ms[]` 格、六个新
+`ease[]` 格，以及布局 pass 里的六条新分支；而 `CGL_TRANS_COUNT` 是导航器要**用 RAM** 付
+的那张表，而这块板只剩 80 字节。
+
+所以组合做成了**描述符**，淡出做成了**通道**：
+
+```c
+typedef struct {
+    uint8_t trans;   /* cgl_trans_t：几何通道                     */
+    uint8_t fade;    /* cgl_fade_t：一个**独立**的通道            */
+    uint8_t ease;    /* cgl_ease_t，或 CGL_PAGE_FX_KEEP_EASE       */
+    uint16_t dur_ms; /* 或 CGL_PAGE_FX_KEEP_MS                     */
+} cgl_page_trans_spec_t;
+
+bool cgl_page_nav_request_spec(nav, CGL_NAV_PUSH, page, &spec, arg);
+```
+
+它的代价是运行中那个转场里的一个字节，加上布局 pass 里的一次判断；换来的是所有组合都
+免费：slide + fade、cover + fade、genie + fade。描述符会被**拷贝**进导航器（调用者的描述
+符通常是栈上的临时量，而请求要活到下一帧边界）。
+
+三段回退的顺序形状不变——页面自己的声明仍然优先，因为是"页面在动"，而
+`cgl_page_trans_cfg_t` 是页面对自己的陈述；描述符是**调用者**对这一次导航的陈述：
+
+| 字段 | 顺序 |
+|---|---|
+| `trans` | 页面声明 -> **本描述符** -> 按动作取默认 |
+| `ease` | 页面声明 -> **本描述符** -> `nav->ease[]` |
+| `dur_ms` | 页面声明 -> **本描述符** -> `nav->duration_ms[]` |
+| `fade` | 只来自本描述符（见下） |
+
+WARNING：`fade` 刻意**没有**页面声明那一侧。加一格就要撑大 `cgl_page_trans_cfg_t`，而
+**每个页面对象都要为 `enter` 与 `leave` 各付一次**——应用里每个页面两个字节，换一个多数
+页面永远不用的通道。想要淡出的页面声明 `trans = CGL_TRANS_FADE` 就够了，它就蕴含了这个
+通道；更复杂的组合在调用点现场拼。
+
+于是 `CGL_TRANS_FADE` 不再是一条**分支**：它就是"通道开着、且没有运动"，`nav__start()`
+一行就把它映射到 `t->fade`。它原来那条分支已从 `nav__layout()` 里整个消失，而行为逐像素
+不变——斜坡的中点仍然是全不透明，页面交换仍然发生在谁也看不见的地方。
+
+### 28.2 转场可以中途反向
+
+页面开始进入后的 300 ms 里，用户完全可能已经改主意了；而两个显然的答案都是错的：忽略这
+次按键读起来就是"按键坏了"，而"先把旧转场跑完再开始第二个"会为一次按键播两段动画。
+
+所以导航器**把正在跑的那个转场反向播放**：
+
+*   输入锁只留**一个洞**——`PUSH` 在飞时的一个 `CGL_EV_BACK`（`cgl_page_nav_event()`）。
+    其他一切照旧被丢弃，包括 `POP` 期间的 BACK：撤销一次 POP 意味着重新进入一个已经被销毁
+    的页面。
+*   补间被**从当前位置重新瞄准**到 0。于是翻转瞬间的几何是**构造性地**连续的——同一个进
+    度交给同一个函数求值——这正是测试可以**零容差**断言的那条性质。
+*   它回到 0 时，这次导航是**被撤销**而不是被完成：`nav__abort()` 是 `nav__apply()` 某个
+    分支加上 `nav__finish()` 对应分支的镜像。撤销一次 PUSH 就是一次 POP 该做的事，生命周
+    期一并算：`on_resume(from)`、`on_exit(to)`，然后 detach 并销毁。撤销一次 POP 之所以
+    可行，正是因为 POP 只在转场**结束时**才销毁它的页面——这同时也是"跑完的 POP 不可反向"
+    的原因。
+*   `REPLACE` 刻意不可反向，那种请求回退到老行为（先跑完，再提交）。"半个替换"不是一个值
+    得为它开第二条代码路径的状态。
+
+`cgl_page_nav_transitions()` **不**计入一次反向；`cgl_page_nav_reversals()` 计入。这就是
+"为什么我的转场计数比按键次数少"的答案。
+
+WARNING，而且值得说精确：**位置**对任何曲线都连续，但**速度**只有 `CGL_EASE_LINEAR` 连
+续。反向那一段复用了去程的曲线，所以一条三次曲线倒着出来并不是它正着进去的镜像。要做镜像就
+需要第二张曲线表和一套逐曲线的镜像规则，只为消掉一道眼睛读作"它掉头了"的折角——而那正是
+真实发生的事。
+
+### 28.3 淡出为什么必须是通道（带渲染器给出的答案）
+
+真正的交叉淡化——用变化的权重混合两个页面——需要一整屏的第二缓冲，而这个框架没有（那正是
+带渲染的意义）。通道是**顺着**这个约束做的：斜坡是一条三角形，恰在中点达到全不透明，所以在
+"看得见的页面被换成另一个"的那一刻，屏幕是**纯背景色**。交换不是被混合掩盖掉的，它发生在
+没有任何像素能暴露它的地方。
+
+### 28.4 演示页，以及给它们把关的开关
+
+三个演示页，外加打开它们的那个子菜单
+（`examples/common/App/app_page_{gallery,fx,rigid,showcase}.c`），统一由应用开关
+`APP_FX_SHOWCASE` 把关：
+
+| 页面 | 它在面板上放什么 |
+|---|---|
+| `gallery` | `cgl_layout` 摆五个槽位、一条四色标渐变、一个软边、带内模糊、一张 `cgl_shadow` 卡片、列表、滑条、开关，以及三个图标（其中一个禁用） |
+| `fx` | 三个发射器（带速率的火焰、扫动的辉光喷泉，以及一个**速率 0**、只能由 `cgl_emitter_emit()` 填的爆发）、一块垂直渐变天空，还有一个把闭环走完的手势识别器：脚本手指 -> TAP -> 在**触点**炸开 |
+| `rigid` | 四条**胶囊**围成的围栏、在里面弹跳的六个球、一个**刚性连杆**单摆、一组软弹簧**拖拽群**（它的运动学锚点由页面扫动），以及由按键切换的世界**时间缩放** |
+| `showcase` | 子菜单本身——一个 `cgl_list`，于是"有多少条目"不再是排版问题——它用**组合**转场（slide **并且** fade）打开另外三个 |
+
+关于它们有三件事值得写下来，因为每一条都是关于**框架**而不是关于演示的事实：
+
+1.  **两块板都没有触摸屏**（一个按键，PC13——见 `board_key.h`），而这一颗按键的时间轴比"短按 /
+    长按"更具体：`KEY_DOWN -> （600 ms）KEY_LONG + CGL_EV_BACK -> （200 ms）KEY_REPEAT ...`。
+    也就是说端口把长按转成"返回"，导航器凭它把**被压入的页面**弹掉——而第一个自动重复要 800 ms
+    才到。于是被压入的页面**收不到** repeat，"长按滚动"在这块板上不存在（28.6 把这条量了出来，
+    也写清了那两个演示页现在各自怎么用它）。手势识别器喂的是**脚本手指**；它分辨不出脚本和面板，
+    页面也如实这么写。
+2.  **拖拽配方不需要任何 API。** 手册 25.5 写得清楚：抓住拖动就是从被抓住的刚体拉一根弹簧
+    到"位置被设成指针的**运动学锚点**"；rigid 页做的正是这件事，只是指针来自页面而不是手
+    指。
+3.  **刚性连杆会漏能量**，而演示是绕过它而不是掩盖它。那个约束是一趟**位置投影**：每一步
+    积分器沿切线把半径拉长 `v^2 / (2r)`，而拉回来的功并不还回去。摆幅因此在约 800 步内衰减
+    到三分之一（回归测试断言的是**刚发射**时的摆幅与**长度**，并写明这一点），所以页面每五
+    秒重新发射一次单摆。迭代求解器能修好它；而一个整步预算只有几百微秒的模块不会为一个演示
+    去买一个。
+
+开关和另外两个一起住在 `app_fx_config.h` 里，由每个板级工程文件决定：
+
+| | `APP_FX_SHOWCASE` | 还需要 |
+|---|---|---|
+| STM32G431（128 KB flash / 32 KB RAM） | `0` | —— |
+| STM32H563（2 MB flash / 640 KB RAM） | `1` | `CGL_PHYS2D_MAX_CAPSULES=8`、`CGL_PHYS2D_MAX_SPRINGS=8` |
+
+那两个池参数是**布局**开关（它们改变 `sizeof(cgl_phys2d_t)`），所以它们属于工程文件而不是
+某个页面的源码；而 `app_fx_config.h` 会在开关与参数不一致时用 `#error` 直接拒绝构建——
+"undefined reference to `cgl_phys2d_capsule_add`"只会报出一个函数名，而不是某人忘掉的那个
+旋钮。
+
+### 28.5 实测开销
+
+| | 参考配置 |
+|---|---|
+| 组合描述符 + 中途反向，**无条件** | Cortex-M4（`-O2`）上 `cgl_page.o` 的 `.text` 增长约 **1.6 KB**：固件从 `.text` 73536 变为 **75180**。`nav__try_reverse()` 被内联进 `cgl_page_nav_frame()`（1584 -> 2804 字节），`nav__abort()` 内联进 `nav__finish()`（200 -> 516） |
+| 同一特性的 RAM | 约 **28 字节**：`cgl_page_nav_t` 里那个待用描述符、它的"有没有"标志与计数器（`fade` / `reversed` 两个字段落在既有填充里，不花代价），加上四个新页面链接的 16 字节。`.bss` 32688 -> **32720** |
+| 小板上 `--gc-sections` 丢掉了什么 | 四个页面本身（map 里 `.text` / `.data` / `.bss` 全是 **0x0**）、`cgl_emitter_view_draw_band()`、`cgl_phys2d_capsule_add()`，甚至连新 **API** 符号 `cgl_page_nav_request_spec()` 都丢了——但**没有**丢掉反向那套机制，因为它从 `cgl_page_nav_event()` 可达，因而被保留。这就是为什么第 28 章要花小板的字节，而第 21..27 章一个字节都不花：那些是**模块**，这一章改的是**导航器** |
+| 演示页，H563 开启时 | 链接通过：`.text` **137928**、`.data` **16**、`.bss` **57240**（`verify_firmware_build.ps1 -Board H563`，该脚本已经从工程文件里读列表与宏了）。28.6 那一整轮改动（三个页面的按键模型、粒子页的背景、三个发射器建色标的顺序）把这个数从改动前的 137892 挪到 137928，也就是 **+36 字节 `.text`**——其中 4 字节是构建脚本改成读工程文件后的源文件顺序，不是代码。大头仍然是 rigid 页那个 `cgl_phys2d_t`（参考池下 13 KB）和粒子页的三个 2 KB 发射器池 |
+| 演示页，G431 关闭时 | 就是上面那些数，而且这一轮**逐字节不变**（`-Board G431` 前后都是 75180/16/32720）；开关正是让它在 32 KB 的片子上成为可能的东西 |
+
+如果小板的哪一天真的需要回那 1.6 KB，出路还是老一套：给 `nav__try_reverse()` /
+`nav__abort()` / 描述符 API 加一个 `CGL_CFG_*` 开关。今天没加，是因为 G431 上 flash 并不
+是稀缺资源（128 KB 用了 75 KB），而"中途反向"是**行为**上的改进、不是让构建去挑选的功能
+——但这段实测记在这里，好让这个决定可以凭一个数字而不是凭一个意见推回去。
+
+### 28.6 帧预算：粒子页那次"卡"，以及它是怎么量出来的
+
+演示页第一次上手就带回来两条报告——"Gallery 里的按钮按不动"、"Particles 非常卡、进出的动画
+也卡"——两条都不是靠读代码能结案的。所以这一轮配了一件**测量工具**：
+`tests/perf_host_test.c`（CMake 目标 `perf_probe`，故意**不**注册进 CTest，因为它不断言任何
+东西、只印一张表）。它把三件事变成数字：
+
+- 用**真实导航器**把页面压进去（转场、淡出、反向都在），而"面板"是一个只数像素、什么都不拷的
+  桩驱动：每帧推出去的像素数就是总线的代价 `px × 16 / f_spi`，**与宿主无关**，因为那是算术；
+- 用与呈现器**同一段循环**（每个带一条 320×4 的画布、裁到该带）跑每个画笔，于是"径向渐变"可以
+  和"线性渐变"在**同一个矩形**上比；
+- 用 `CGL_WF_VISIBLE` 一次藏一棵子树再重测，于是"这一帧的 CPU 是谁花的"是个答案而不是个猜测。
+
+**第一条结论不在任何页面的源码里，而在按键的时间轴上。** 端口给出的完整时间轴是
+
+```
+KEY_DOWN --600 ms--> KEY_LONG + CGL_EV_BACK --200 ms--> KEY_REPEAT ...
+```
+
+**自动重复在长按之后，不在之前**，而端口把长按转成那条合成的 `CGL_EV_BACK`，导航器在
+`cgl_page_nav_event()` 里凭它把栈弹掉：一个**不在栈底**的页面在 600 ms 就已经离开了，它需要
+的第一个 `KEY_REPEAT` 却要 800 ms 才到。也就是说**被压入的页面根本用不了 repeat**。Gallery
+与 showcase 此前都把它当功能写着（一个在注释里、一个在代码里），实际一次都没跑过——而这正是
+"按钮按不动"的真正原因：轻触本来是留给**聚焦控件**的，这两个页面却谁都没有设过焦点，于是
+`KEY_UP` 落进控件树之后没有任何控件接它。
+
+现在的分工：
+
+| 事件 | gallery | showcase |
+|---|---|---|
+| `KEY_UP`（< 600 ms） | 游标走一行（环形），且**不消费** → 同一个释放继续进控件树，聚焦的按钮真的被按下、`on_click` 翻转开关 | 打开游标所在的条目 |
+| `on_resume` | —— | 游标前进一格 |
+| `KEY_LONG` / `BACK` | 不消费 = 退出 | 不消费 = 退出 |
+
+showcase 的游标为什么靠 `on_resume` 走：它不能吃掉 `BACK`（那会让页面永远出不去），也不能靠
+repeat（上面那条时间轴），于是每被交还一次屏幕就前移一格——"打开高亮的那一个，回来时下一个高亮"。
+三个演示页因此一个按键都能到，而"轻触打开高亮项"这条用户默认规则始终成立。两页的按键模型现在由
+`tests/showcase_host_test.c` 断言，包括"两次轻触 = 开关开又关"——走的是框架自己的按键路径
+（`cgl_widget_dispatch_event`），而不是直接调回调。
+
+**第二条结论是带渲染器的代价模型**，它解释了同一段绘制代码为什么在这块屏上会贵 38 倍：
+
+> 一个控件每帧被画的次数 = 它落进的**受损带**数。一块覆盖整个视口的画笔因此每帧要计 38 次，
+> 而粒子页每一步都把三个发射器层标记为受损，也就是整屏。
+
+于是"背景用哪种渐变"从一个审美问题变成了一个数量级问题：
+
+| 一块屏幕（43 带）上的画笔 | 描到的像素 | 宿主 ms | 相对平铺填充 |
+|---|---|---|---|
+| 平铺填充（下限） | 46176 | 0.005 | 1× |
+| 垂直线性渐变 | 46176 | 0.16 | 45× |
+| **径向渐变 r=150（原来的背景）** | 41762 | **1.77** | **497×** |
+| 软边圆盘（脚本手指，r=7 f=6） | 249 | 0.009 | 3× |
+| 径向 + 两个晕（gallery 卡片） | 2525 | 0.09 | 25× |
+| 整屏混合（转场淡出，50 %） | 55040 | 0.21 | 60× |
+
+径向渐变每**像素**要一次整数开方、一次除法和一次色标行走；线性渐变每**行**只要一次采样。粒子
+页原来的背景是一块半径 150 的径向渐变（覆盖整个视口），还要在 38 个带里各画一遍：
+
+| 粒子页（宿主 ms/帧） | 修前 | 修后 |
+|---|---|---|
+| 稳态 | 1.4 – 2.2 | **0.22 – 0.25** |
+| 进场（组合转场 slide+fade，16 帧） | ~2 | **~0.3** |
+| 退场（POP 默认的**吸入**转场，19 帧） | 均值 39 – 48，最差 **157** | **~0.3**（最差帧 0.93） |
+
+退场那一列带出第三条结论，也是这一轮最值钱的一条：**POP 的默认转场是"吸入"，也就是一套 warp
+（重投影）**，而在 warp 下逐像素画笔的行走范围不再受目的带约束——同一块径向渐变从 1.77 ms
+变成 **144 ms 一块屏（8326× 平铺填充）**；换成线性渐变后是 0.21 ms（12×）。这个悬崖**没有**被
+修：它属于 `cgl_gradient` 与 `cgl_warp` 的边界语义，得单独做、单独测。但随附页面里已经没有任何
+代码踩在它上面——径向画笔如今住在 gallery 的卡片里（169×50，八分之一块屏），那是它唯一的用武之地。
+
+同一台仪器还抓出了这一页的**第二个**毛病，而且它是因为"代价"才露头的：C 段那张"按子树拆开"的表里，
+三个发射器层的代价是 **~0.00 ms**——真实、也是一个症状。三个发射器各自把色标（ramp）建在**安装描述符
+之前**，而描述符里就存着色标（`stop_count` + `stop[]`），`cgl_emitter_set_desc()` 会把整个结构体覆盖掉：
+`stop_count` 回到 0、每个粒子采样出的 alpha 都是 0，于是**一整池活粒子一个像素都不画**。页面自己的测试
+断言的是"有粒子活着"——它仍然成立（数字对、画布空），所以那条断言看不见这个 bug；现在它改成两处更
+靠外的东西：引擎直接画一遍要 > 0 个像素，以及把三层藏掉再画一遍、两幅图必须**不一样**（实测 381 个
+像素变化）。修完这一处，粒子才真的出现在面板上。
+
+修完之后的粒子页**是总线受限的**，而这正是它该待的位置：每帧 49 173 像素 = 62 MBits/s 上的
+**12.69 ms**，16.6 ms 预算剩下的部分才留给 CPU（0.3 ms）和其余一切。整块屏一帧是 **14.2 ms**
+（G431 那颗 42.5 MBits/s 的 SPI 上是 20.7 ms——那块板永远做不到 60 fps 的整屏刷新，这个数也是
+这么算出来的）。`board_lcd.c` 里那句"BR=/8 -> 31 MBits/s"是上一版 `.ioc` 的遗留，一并改成了
+62，因为帧预算正是围着它算的。
+
+复现（同一条命令在两块板上都成立，`-Board` 决定用哪个工程文件）：
+
+```
+cmake -B build/host -DCYTGL_BUILD_TESTS=ON
+cmake --build build/host --target perf_probe
+./build/host/perf_probe
+
+pwsh -File tools/verify_firmware_build.ps1                  # G431
+pwsh -File tools/verify_firmware_build.ps1 -Board H563      # H563
+```
+
+---
+
+---
+
+## 29. 图片：flash 常驻资产、带绑定光栅器与帧序列
+
+### 29.1 先算账：图片是 flash 预算，不是 RAM 预算
+
+一个 320×172 的 RGB565 屏幕是 110 KB，而参考 MCU 只有 32 KB RAM。**图片因此不能"加载"**：`cgl_img_t` 是一个指向 `static const` 表的 **POD 描述符、零生命周期**，光栅器逐像素当场解码。
+
+```
+cgl_img_t ──► const uint8_t *data   （flash，static const）
+           └─► const cgl_color_t *pal （PAL8 专用）
+```
+
+这带来一个和本仓库其它结论一致的结果：**图片模块没有 `CGL_CFG_IMAGE` 开关**。`libcytgl.a` 只在有人引用 `cgl_image_*` 符号时才拉进 `cgl_image.o`，`--gc-sections` 再丢掉其余部分。实测（见 29.9）：G431 工程 `APP_FX_IMAGE=0`，`text` 只因为导航器那一个字节（见 29.8）多了 44 B，map 里所有 image 段的地址都是 `0x00000000`。
+
+真正需要预算的是**资产本身**，而它的数字完全由你烘焙的格式和尺寸决定：
+
+| 格式 | 字节/像素 | 80×80 | 内循环做的事 |
+|---|---|---|---|
+| `CGL_IMG_RGB565` | 2 | 12 800 | 直接 store（可选跳过颜色键） |
+| `CGL_IMG_COV8` | 1 | 6 400 | `blend(dst, ink, cov)`，cov=0 跳过 |
+| `CGL_IMG_PAL8` | 1 | 6 400 + 调色板 | 查表 store（可跳过索引 `key`） |
+| `CGL_IMG_MASK1` | 1/8 | 800 | 位为 1 则 store `ink` |
+
+四种格式不是同一种东西的四种写法，而是**四种真正不同的内循环**——这也是 `fmt` 是枚举而不是 `bpp` 字段的原因。
+
+### 29.2 `COV8`：本框架最该用的那一种
+
+`COV8` 把一张灰度画变成 **8 位覆盖度 + 一个运行时才决定的墨色**。同一张表于是能当白精灵、能当琥珀精灵、也能当禁用行里的暗精灵。
+
+它就是 `cgl_icon` 的想法，只不过 `cgl_icon` 只能有一位，而 `COV8` **保留了 1 位掩码必须扔掉的抗锯齿边缘**。白线黑底的线稿正好是这个形状。
+
+一条必须写下来的语义：**覆盖度 255 是"完全不透明"，而且是一次 store 不是一次混合**。覆盖度字节是 0..255，和每一种图像格式的 alpha 一样（PNG、GIF），所以 255 必须意味着不透明。若把它送进 `cgl_color_blend_q8(dst, ink, 255)`，算出来是 `(dst*1 + ink*255) >> 8`，也就是**让 1/256 的底色从资产自称"实心"的像素里透出来**。深色面板上看不出来，代价是"实心精灵并不实心"这句话没法成立，而"墨迹面积恰好是 `w*h*scale²`"这条断言也就没法验了。顺带的收益很好：实心美术走 store 快路径，只有抗锯齿边缘才混合。
+
+注意框架自身的覆盖率是 0..**256**，所以这是全仓库唯一一处需要把两套约定显式对齐的地方。
+
+### 29.3 烘焙：`tools/mkbmp.py`
+
+`mkbmp.py` 是这个契约的**离线那一半**：所有有损的决定都在 PC 上做一次，而不是在一块负担不起的 MCU 上做。它和 `mkfont.py` / `mklogo.py` 遵守同一条家规：**只用标准库**（PNG 解码靠 `zlib` + `struct`，约八十行），输出一条**头文件**而不是一个编译单元（这个仓库的固件构建按**目录列表**收集源文件，不在列表里的文件根本不会编译），并把**生成命令行**写进文件里。
+
+```bash
+# 一张可着色精灵，按显示尺寸（而不是原始尺寸）烘焙
+python tools/mkbmp.py --in logo.png --format cov8 --cov-from luma \
+                      --scale 2 --name logo --out App/logo.h
+
+# 14 帧动画长条，外加一个可以直接看的 PPM 预览
+python tools/mkbmp.py --in "frames/*.png" --strip --format cov8 \
+                      --cov-from luma --name astro --preview build/astro.ppm \
+                      --out App/astro.h
+
+# 4×4 图集 keyed 掉一种颜色
+python tools/mkbmp.py --in "icons/*.png" --atlas 4x4 --format pal8 \
+                      --key ff00ff --name icons --out App/icons.h
+```
+
+**按显示尺寸烘焙是整个工具里最大的那根 flash 杠杆**：80×80 的原图按 40×40 显示，`COV8` 就是原尺寸的四分之一。缩放**只支持整数倍**，因为光栅器也只支持整数倍（`cgl_icon` 是同一条约定）——分数缩放会让工具和固件对"什么是一个像素"产生分歧。
+
+**先量化再决定透明**。工具先把像素量化到 RGB565（用的就是 `CGL_RGB565` 那几个掩码），然后才判断颜色键。反过来做（先判透明、再量化）正是边缘像素与键色差一级、于是长出一圈一像素光晕的原因。
+
+### 29.4 整数缩放：竖向那一半是最容易漏掉的地方
+
+`scale` 是"每个源像素几个屏幕像素"，上限 `CGL_CFG_IMAGE_MAX_SCALE`。没有插值：重采样一张位图必须发明资产里并不存在的中间色，而框架对软边的回答是几何式的 `cgl_blur` 一族，不是重采样器。
+
+代价与规则同 `cgl_icon`：**每个源像素一个 `scale × scale` 实心块**。而"实心块"这件事有一条只在**目标行**遍历下才成立的写法：
+
+> 目标行 `dy` 反查源行 `dy / scale`，每个目标行独立走一遍。
+
+反过来按**源行**遍历——也就是字体光栅器和圆弧光栅器天然的做法，因为对它们而言一个源行确实落到一个目标行——会在每 `scale` 个源行里只画 **1** 个目标行，于是 `scale × scale` 的块只在水平方向放大、竖直方向**完全没放大**。scale 2 时是一半墨量，scale 5 时是五分之一，而画面**看起来仍然像那张图**，只是被压扁了——这类缺陷会被归咎到资产头上。`tests/image_host_test.c` 用"墨迹面积恰好是 `w*h*scale²`"把它钉住，第 1 节再用同一张图的 scale 1/2/3 钉住带接缝。
+
+`cgl_canvas_src_window()` 的绑定在这里不是优化而是前提：一条 4 行的带只画得到 4 行，不绑的话 80 行的图每帧要走 43 遍，也就是画 80 行要走 3440 次行遍历。
+
+### 29.5 子矩形视图：一个表，两个用途
+
+`cgl_img_t::stride`（每行多少像素）与 `w` 分开，是为了 `cgl_img_sub()`：它给出的**视图**和源图共用同一个 `data` 指针加偏移，**不复制一个像素**，于是一张 22 400 B 的长条既能当动画图集、又能当静帧用，只多 32 B 的描述符。
+
+这个字段是被一次真实的 bug 逼出来的，而且它的症状极难辨认：14 格的条带里取第 2..13 格，视图宽 12 格而表的每行仍然是 14 格；用 `w` 去索引行，**每行错位一格**——在 80 px 的精灵上那是一道斜向的涂抹，看起来像"资产有问题"。
+
+`MASK1` 还有一条格式本身的限制：**视图左边必须落在字节边界上**。该位序没有字节内的子偏移，一个从半个字节开始的精灵需要把整张表移进 RAM，所以它被**拒绝并计数**。
+
+### 29.6 颜色键：每像素零字节的透明
+
+给每个像素加 alpha 会让每张 `RGB565` / `PAL8` 资产翻倍，并在热循环里多一次乘法。替代方案是点明**一个**值表示"别动目标"——就是八十年代每个 LCD 控制器都有的颜色键技巧——它在描述符里花**一个标志位加一个字，零字节每像素**。
+
+`PAL8` 的键是一个**调色板索引**而不是颜色；`COV8` 和 `MASK1` 根本不需要它，它们的"没有墨就是透明"。
+
+### 29.7 帧序列：`cgl_sprite`
+
+"会动的精灵"是单个资产表达不了的第一件事，而最省事的写法——N 个 `cgl_image_t` 控件、页面每帧换资产——要付 N 个描述符**并且**每次换索引就让整帧失效。
+
+`cgl_sprite` 只持有**一个指针**和一个 `uint16_t` 索引，格子矩形在 `draw` 里现算：
+
+```c
+cgl_sprite_init(&sp, "sp", frame, CGL_COLOR_AMBER, CGL_CFG_BG_COLOR);
+cgl_sprite_set_sheet(&sp, &img_anim_img, 40u, 40u);   /* 只有格子尺寸是调用者要说的 */
+cgl_sprite_set_frame_ms(&sp, 70u);
+cgl_sprite_set_pingpong(&sp, true);
+cgl_sprite_set_playing(&sp, true);
+```
+
+**帧数是推导出来的**（`sheet->w / cell_w` × `sheet->h / cell_h`），因此不可能与资产不一致。格子尺寸**除不尽**条带时被**拒绝并计数**，而不是钳位：1120 px 的条带配 90 px 的格子会静悄悄变成 12 帧而不是 14 帧，动画看上去完全正常、只是少放了两帧——一个**看起来合理但是错的**帧数正是这套计数器存在的理由。
+
+它用的是一个朴素的毫秒累加器而不是 `cgl_anim_t`：帧时钟没有缓动曲线要表达，而那个补间是 24 B RAM，这个控件花掉它只为算 `elapsed >= frame_ms`。`frame_ms == 0` 表示"每次 `update` 走一帧"，这让控件**不带时钟就可测**：主机测试调 N 次 `update()` 就落在第 N 帧。
+
+### 29.8 一处框架改动：长按带来的 BACK 归谁
+
+这一条和图片无关，但它是在做这一章的过程中**测出来的**，因此记在这里。
+
+参考板把一次长按表达成**两个**事件：`CGL_EV_KEY_LONG`，紧接着 `CGL_EV_BACK`（`port__poll_input()`）。导航器在 `depth > 1` 时**自己**处理 BACK、在把事件交给页面**之前**就返回。于是一个想"长按进入"的页面，它请求的 PUSH 会被同一个手势带来的 BACK 顺手丢掉。
+
+主机上量出来的原状（`tests/showcase_host_test.c` 第 B2 节，把子菜单按固件那样推到另一个页面之上、喂给它端口真实产生的那一串事件）：
+
+```
+depth 2: 长按 -> pending=1，紧随其后的 BACK -> depth 1，顶层是下面那个页面
+```
+
+也就是**什么都不打开，还顺手把你踢回上一层**。最初用一个字节修的：`cgl_page_nav_t::long_handled`——**消费了 `KEY_LONG` 的页面，同时拥有随它而来的那个 BACK**。**那个字节现在没有了**，因为它治的是症状。`CGL_EV_KEY_DOUBLE` 从旁边绕开了整件事：双击在 `board_key.c` 里识别——那一层本来就拥有全部时间信息——并且作为**一个**事件到达，它
+
+* **前面没有 `CGL_EV_KEY_UP`**：第二次释放是**替代**那个 UP 而不是跟在它后面，所以一个把 UP 当动作（"移动光标"）的页面，不会因为一次双击把那个动作执行两遍；
+* **后面也没有 `CGL_EV_BACK`**：根本没有东西留给导航器重新解释成"离开"。
+
+一个事件就是它字面上的意思，在任何栈深度成立，导航器**不需要任何状态**。showcase 子菜单用的就是它，而那里的一次长按现在表示"离开"，和其它每一页一样。
+
+代价是**页面里**的一个字节：双击中间那个 UP 是货真价实的一次点击、真的会把光标挪一格，所以要打开的是它**之前**那一行（`app_page_showcase_t::tap_prev`）。
+
+检测器本身由 `tests/board_key_host_test.c` 钉住，包括"一次完整双击恰好是 `DOWN, UP, DOWN, DOUBLE`"。
+
+### 29.9 演示页与两个工程
+
+`examples/common/App/app_page_image.c` 把同一批美术用**四种格式**并排放：三张 80×80 的 `RGB565` 静帧、一条 14 帧的 `COV8` 长条在播、以及 40×40 的 `COV8` / `MASK1` / `PAL8` 三张对照卡。按键在四种墨色之间循环，屏幕上的状态行报帧号、墨色名，以及**由五个描述符的 `bytes` 字段实算**出来的资产字节数（硬写一个"47.9 KB"在屏幕上的数字，会在第一次有人按别的尺寸重新烘焙时开始说谎，而且没有任何东西会提示）。
+
+这一页由 `APP_FX_IMAGE` 门控，理由是 **flash 而不是 RAM**：五个资产合计 **49 800 B**，和 G431 那个工程 75 296 B 的 text 挤不进 128 KB；H563 工程（2 MB flash / 640 KB RAM）构建它。它从 **showcase 子菜单**进入而不是主菜单——主菜单的行距是手算的，而且代码里已经写明它在六行就到头了（第 28 章）。
+
+固件体积实测（`tools/verify_firmware_build.ps1` 的 bash 复刻，同 flags 同源集）：
+
+| 工程 | `APP_FX_IMAGE` | text | data | bss | 备注 |
+|---|---|---|---|---|---|
+| STM32G431（128 KB flash / 32 KB RAM） | `0` | 75 296 | 16 | 32 720 | bss 与上一版**持平**：删掉的 `long_handled` 那 1 B，正好抵掉按键状态机新增的 `click_armed` + `click_ms` |
+| STM32H563（2 MB flash / 640 KB RAM） | `1` | 193 596 | 16 | 58 136 | bss **少 16 B**（同上，且 `doubles` 计数器是 `uint16_t`） |
+
+两页都可测：`tests/image_page_test.c` 在主机上用 `APP_FX_IMAGE=1` 编译这个页面并把它**当成固件那样接进导航栈**，因此"页面能被打开"这件事本身也是被断言的。
+
+---
 ## 附录 A 公共头文件与职责索引
 
 | 头文件 | 职责 | 主要标识符 |
@@ -3358,21 +4750,31 @@ void app_run(void)
 | `cytgl/cgl_types.h` | 颜色、点、矩形、输入事件、唯一混合公式、强制内联宏 | `cgl_color_t`、`cgl_point_t`、`cgl_rect_t`、`cgl_event_t`、`cgl_color_blend_q8()`、`CGL_AINLINE` |
 | `cytgl/cgl_math.h` | 整数三角、极坐标映射、范围比例、整数平方根 | `cgl_angle_t`、`cgl_sin_q8()`、`cgl_math_polar()`、`cgl_math_polar_q6()`、`cgl_math_frac_q8()`、`cgl_math_isqrt()` |
 | `cytgl/cgl_canvas.h` | 条带画布、图元、变形描述符、覆盖率混合、分层暂存 | `cgl_canvas_t`、`cgl_warp_t`、`cgl_canvas_*()` |
+| `cytgl/cgl_gradient.h` | 整数颜色渐变（线性 + 径向、多色标）；只往画布里画，不知道控件的存在 | `cgl_gradient_t`、`cgl_grad_stop_t`、`cgl_grad_dir_t`、`cgl_gradient_*()`、`cgl_canvas_fill_rect_gradient*()`、`cgl_canvas_disc_gradient*()` |
+| `cytgl/cgl_blur.h` | 软边（羽化矩形与圆盘，解析式，因此与带无关）、带内盒式模糊及其蒙版（磨砂），以及建立在其上的 `cgl_shadow` 控件 | `cgl_canvas_fill_rect_soft()`、`cgl_canvas_shadow_rect()`、`cgl_canvas_disc_soft()`、`cgl_canvas_box_blur()`、`cgl_canvas_frost()`、`cgl_shadow_t`、`cgl_shadow_*()` |
 | `cytgl/cgl_font.h` | 点阵字体与文本绘制 | `cgl_font_t`、`cgl_font_8x16`、`cgl_font_12x24`、`cgl_font_draw_text*()` |
 | `cytgl/cgl_widget.h` | 控件树、标志、平移/变形/组不透明度、损坏汇、命中测试、事件分发 | `cgl_widget_t`、`cgl_widget_vt_t`、`cgl_widget_*()` |
+| `cytgl/cgl_layout.h` | 一次性 frame 布局：堆叠与网格，只写 frame，不改变任何别的东西 | `cgl_layout_dir_t`、`cgl_layout_align_t`、`cgl_layout_stack*()`、`cgl_layout_grid()`、`cgl_layout_cell()` |
 | `cytgl/cgl_panel.h` | 内置控件：背景/边框容器 | `cgl_panel_t`、`cgl_panel_init()` |
-| `cytgl/cgl_label.h` | 内置控件：文本标签（定长缓冲、自制数字格式化） | `cgl_label_t`、`cgl_label_set_text/int/fixed1()` |
+| `cytgl/cgl_label.h` | 内置控件：文本标签（定长缓冲、自制数字格式化） | `cgl_label_t`、`cgl_align_t`、`cgl_label_set_text/int/fixed1()` |
 | `cytgl/cgl_bar.h` | 内置控件：进度/电平条（任意有符号范围、两种取向、边框、分段、补间） | `cgl_bar_t`、`cgl_bar_*()` |
+| `cytgl/cgl_button.h` | 内置控件：按钮（按下/释放/禁用、圆角、可选渐变、触摸 + 焦点按键、点击回调） | `cgl_button_t`、`cgl_button_cb_t`、`cgl_button_*()` |
+| `cytgl/cgl_slider.h` | 内置控件：可拖拽滑条（任意有符号范围、两种取向、四色、胶囊凹槽与手柄、拖拽 + nudge） | `cgl_slider_t`、`cgl_slider_cb_t`、`cgl_slider_*()` |
+| `cytgl/cgl_toggle.h` | 内置控件：带动画过渡的开关（同一个补间同时驱动旋钮位置与轨道颜色） | `cgl_toggle_t`、`cgl_toggle_cb_t`、`cgl_toggle_*()` |
+| `cytgl/cgl_icon.h` | 内置控件：可着色的 1 位掩码，外加供其他排版复用的掩码光栅器 | `cgl_icon_mask_t`、`cgl_icon_t`、`cgl_icon_draw_mask()`、`cgl_icon_*()` |
+| `cytgl/cgl_list.h` | 内置控件：基于调用者拥有的条目数组的滚动列表，带游标与触摸仲裁 | `cgl_list_item_t`、`cgl_list_t`、`CGL_LIST_NONE`、`cgl_list_*()` |
+| `cytgl/cgl_image.h` | flash 常驻图片资产描述符（四种像素格式）、带绑定光栅器、`cgl_image` 控件与 `cgl_sprite` 帧序列控件 | `cgl_img_t`、`cgl_img_fmt_t`、`cgl_image_draw()`、`cgl_img_sub()`、`cgl_image_t`、`cgl_sprite_t`、`cgl_image_rejected()`、`cgl_sprite_rejected()` |
+| `cytgl/cgl_touch.h` | 单指手势识别器：点按/长按/拖拽/滑动，以及两个导航辅助函数 | `cgl_touch_t`、`cgl_gesture_t`、`cgl_gesture_ev_t`、`cgl_touch_*()`、`cgl_touch_nav_back/push()` |
 | `cytgl/cgl_arc.h` | 径向工具箱：覆盖率、渐细指针、着色表面、圆环仪表、不透明度包装 | `cgl_arc_cov_q6()`、`cgl_arc_stroke_*()`、`cgl_arc_needle*()`、`cgl_arc_surface_*()`、`cgl_arc_gauge_*()`、`cgl_arc_draw_*()` |
 | `cytgl/cgl_watch.h` | 内置控件：模拟表盘（时基与日历、分度环、三针、轴心、彗尾、玻璃罩） | `cgl_watch_t`、`cgl_watch_config_t`、`cgl_watch_*()` |
 | `cytgl/cgl_display.h` | 显示驱动虚表、条带呈现、损坏累积 | `cgl_display_drv_t`、`cgl_display_t`、`cgl_display_present()` |
 | `cytgl/cgl_time.h` | 唯一的时钟：帧时间、定步调度、帧率 | `cgl_clock_t`、`cgl_clock_begin/next_step()` |
 | `cytgl/cgl_anim.h` | 整数补间与 Q8 缓动曲线 | `cgl_anim_t`、`cgl_ease_t`、`cgl_anim_*()` |
-| `cytgl/cgl_page.h` | 页面对象、生命周期、导航栈、转场、页面表 | `cgl_page_t`、`cgl_page_vt_t`、`cgl_page_nav_*()`、`cgl_page_register()` |
+| `cytgl/cgl_page.h` | 页面对象、生命周期、导航栈、转场（含**组合描述符**与淡出通道）、中途反向、页面表 | `cgl_page_t`、`cgl_page_vt_t`、`cgl_page_trans_spec_t`、`cgl_fade_t`、`cgl_page_nav_*()`、`cgl_page_register()` |
 | `cytgl/cgl_screen.h` | 显示 + 时钟 + 导航器 + 输入队列 = 一帧 | `cgl_screen_t`、`cgl_screen_frame()` |
 | `cytgl/cgl_port.h` | 移植契约：端口描述符、框架侧实例、帧入口 | `cgl_port_t`、`cgl_port_ctx_t`、`cgl_port_bind/frame()` |
 | `ext/cgl_ext_basis.h` | 扩展模块共用：Q12.4 约定、强制内联宏 | `CGL_EXT_Q4_SHIFT`、`CGL_EXT_Q4_ONE`、`CGL_EXT_INLINE` |
-| `ext/cgl_phys2d.h` | 定点圆盘刚体世界（粗筛 + 求解器 + 2.5D 竖轴） | `cgl_phys2d_t`、`cgl_phys2d_body_t`、`cgl_phys2d_*()` |
+| `ext/cgl_phys2d.h` | 定点圆盘刚体世界（粗筛 + 求解器 + 2.5D 竖轴 + 静态胶囊障碍），加上世界自己的时间缩放与可选的距离约束（软弹簧与刚性连杆） | `cgl_phys2d_t`、`cgl_phys2d_body_t`、`cgl_phys2d_spring_t`、`cgl_phys2d_*()` |
 | `ext/cgl_iso2d.h` | 等轴测相机与计数排序深度排序器（不认识刚体） | `cgl_iso2d_cam_t`、`cgl_iso2d_sorter_t`、`cgl_iso2d_view_t`、`cgl_iso2d_*()` |
 | `ext/cgl_iso2d_phys2d.h` | 两层之间唯一的桥（全内联） | `cgl_iso2d_phys2d_read/src()`、`cgl_iso2d_sort_bodies()` |
 | `ext/cgl_particles.h` | Q8.8 粒子云、环绕相机、透视除法表 | `cgl_particles_t`、`cgl_particles_cam_t`、`cgl_particles_*()` |
@@ -3382,13 +4784,24 @@ void app_run(void)
 | `ext/cgl_debris_view.h` | 地面、网格、深度排序刚体的绘制器 | `cgl_debris_view_draw()`、`cgl_debris_palette_t` |
 | `ext/cgl_bounce.h` | 重力球：重力、四壁、恢复系数、按身份自愈 | `cgl_bounce_t`、`cgl_bounce_*()` |
 | `ext/cgl_bounce_view.h` | 重力球绘制器与独立小球控件 | `cgl_bounce_view_draw()`、`cgl_bounce_widget_t` |
-| `ext/*_config.h` | 各层/各效果的编译期开关（按层拆分） | `CGL_PHYS2D_*`、`CGL_ISO2D_*`、`CGL_PARTICLES_*`、`CGL_DEBRIS_*`、`CGL_BOUNCE_*`、`CGL_CFG_PARTICLES/DEBRIS/BOUNCE` |
+| `ext/cgl_emitter.h` | 可编程屏幕空间粒子发射器：发射描述符、速率、寿命、随生命变化的颜色渐变、一个碰撞区域（与框架无关，Q12.4） | `cgl_emitter_t`、`cgl_emitter_desc_t`、`cgl_emitter_particle_t`、`cgl_emitter_*()` |
+| `ext/cgl_emitter_view.h` | 发射器的带绘制器（三种绘制模式、逐粒子不透明度） | `cgl_emitter_view_draw_band()` |
+| `ext/*_config.h` | 各层/各效果的编译期开关（按层拆分） | `CGL_PHYS2D_*`、`CGL_ISO2D_*`、`CGL_PARTICLES_*`、`CGL_EMITTER_*`、`CGL_DEBRIS_*`、`CGL_BOUNCE_*`、`CGL_CFG_PARTICLES/EMITTER/DEBRIS/BOUNCE` |
 
 ## 附录 B 编译期配置宏索引
 
 **面板与内存**
 
-`CGL_CFG_SCREEN_W`、`CGL_CFG_SCREEN_H`、`CGL_CFG_BAND_H`、`CGL_CFG_ALPHA`、`CGL_CFG_ALPHA_LEVELS`、`CGL_CFG_ALPHA_LEVEL_STRIDE`、`CGL_CFG_ALPHA_BUDGET`、`CGL_CFG_ALPHA_BYTES`（派生）、`CGL_CFG_LABEL_MAX_TEXT`、`CGL_CFG_WIDGET_MAX_CHILDREN`、`CGL_CFG_PAGE_STACK_MAX`、`CGL_CFG_INPUT_QUEUE`。
+`CGL_CFG_SCREEN_W`、`CGL_CFG_SCREEN_H`、`CGL_CFG_BAND_H`、`CGL_CFG_ALPHA`、`CGL_CFG_ALPHA_LEVELS`、`CGL_CFG_ALPHA_LEVEL_STRIDE`、`CGL_CFG_ALPHA_BUDGET`、`CGL_CFG_ALPHA_BYTES`（派生）、`CGL_CFG_LABEL_MAX_TEXT`、`CGL_CFG_GRADIENT_STOPS`、`CGL_CFG_BUTTON_MAX_TEXT`、`CGL_CFG_BLUR_MAX_RADIUS`、`CGL_CFG_BLUR_PASSES`、`CGL_CFG_WIDGET_MAX_CHILDREN`、`CGL_CFG_PAGE_STACK_MAX`、`CGL_CFG_INPUT_QUEUE`。
+
+**输入与手势**
+
+`CGL_CFG_TOUCH_SLOP_PX`、`CGL_CFG_TOUCH_SWIPE_MIN_PX`、`CGL_CFG_TOUCH_SWIPE_MIN_SPEED_PX_S`、`CGL_CFG_TOUCH_LONG_MS`、`CGL_CFG_TOGGLE_MS`。
+
+**图片**
+
+`CGL_CFG_IMAGE_MAX_SCALE`（`cgl_image_t` / `cgl_sprite_t` 的整数放大上限，默认 8，与 `CGL_CFG_ICON_MAX_SCALE` 同理由同取值）。**没有** `CGL_CFG_IMAGE`：图片模块不带任何自己的表，每一字节都是应用的资产，`libcytgl.a` 只在有人引用 `cgl_image_*` 符号时才拉进 `cgl_image.o`，`--gc-sections` 再丢掉其余部分（第 29.1 节有实测）。
+
 
 **径向模块**
 
@@ -3408,10 +4821,11 @@ void app_run(void)
 
 **扩展模块**
 
-物理：`CGL_PHYS2D_SCREEN_W/H`、`CGL_PHYS2D_WORLD_W_PX/H_PX`、`CGL_PHYS2D_WORLD_X0_PX/Y0_PX`、`CGL_PHYS2D_CELL_SHIFT`、`CGL_PHYS2D_MAX_BODIES`、`CGL_PHYS2D_MAX_VELOCITY_PX`、`CGL_PHYS2D_GRAVITY_Z_PX`、`CGL_PHYS2D_LAUNCH_MIN_Q4`、`CGL_PHYS2D_LAUNCH_GAIN_Q8`、`CGL_PHYS2D_LAND_REST_Q8`、`CGL_PHYS2D_LAND_MIN_Q4`、`CGL_PHYS2D_USER_STORAGE`。
+物理：`CGL_PHYS2D_SCREEN_W/H`、`CGL_PHYS2D_WORLD_W_PX/H_PX`、`CGL_PHYS2D_WORLD_X0_PX/Y0_PX`、`CGL_PHYS2D_CELL_SHIFT`、`CGL_PHYS2D_MAX_BODIES`、`CGL_PHYS2D_MAX_VELOCITY_PX`、`CGL_PHYS2D_GRAVITY_Z_PX`、`CGL_PHYS2D_LAUNCH_MIN_Q4`、`CGL_PHYS2D_LAUNCH_GAIN_Q8`、`CGL_PHYS2D_LAND_REST_Q8`、`CGL_PHYS2D_LAND_MIN_Q4`、`CGL_PHYS2D_USER_STORAGE`、`CGL_PHYS2D_MAX_SPRINGS`（0 = 完全没有约束池）、`CGL_PHYS2D_MAX_CAPSULES`（0 = 完全没有障碍池）。结构常量：`CGL_PHYS2D_TIME_ONE`（256，以 Q8 缩放表示的实时）、`CGL_PHYS2D_SPRING_RIGID`、`CGL_PHYS2D_CAPSULE_LIMIT_Q4` / `CGL_PHYS2D_CAPSULE_MAX_R_Q4`（胶囊必须满足的边界）。
 投影：`CGL_ISO2D_DEPTH_BUCKETS`、`CGL_ISO2D_MAX_POINTS`、`CGL_ISO2D_COS30_Q8`、`CGL_ISO2D_SIN30_Q8`、`CGL_ISO2D_SQRT3_Q8`、`CGL_ISO2D_LIFT_Q8`。
 粒子：`CGL_CFG_PARTICLES`、`CGL_PARTICLES_SCREEN_W/H`、`CGL_PARTICLES_MAX`、`CGL_PARTICLES_BUCKETS`，以及引擎常量 `CGL_PARTICLES_GRID_W/H`、`CGL_PARTICLES_CELL_PITCH_Q8`、`CGL_PARTICLES_WORLD_HALF_SPAN_Q8`、`CGL_PARTICLES_NEAR_Q8/FAR_Q8`、`CGL_PARTICLES_TRIGGER_TICKS`、`CGL_PARTICLES_CAM_PITCH_A/DIST_PX/FOCAL_PX/DOLLY_Q8`、`CGL_PARTICLES_DOT_SPAN_Q8/DOT_BASE_Q8`、`CGL_PARTICLES_STORAGE_BYTES(n)`。
 碎裂：`CGL_CFG_DEBRIS`、`CGL_DEBRIS_SCREEN_W/H`、`CGL_DEBRIS_STEP_Q4`、`CGL_DEBRIS_DOT_R_Q4`、`CGL_DEBRIS_DOT_PX`、`CGL_DEBRIS_BALL_R_Q4`、`CGL_DEBRIS_BALL_SPEED_Q4`、`CGL_DEBRIS_BALL_PX`、`CGL_DEBRIS_BALL_START_X_Q4`、`CGL_DEBRIS_BALL_START_Y_OFFSET_Q4`、`CGL_DEBRIS_SETTLE_MS`、`CGL_DEBRIS_EXIT_MARGIN_PX`、`CGL_DEBRIS_SCENE_STYLE`、`CGL_DEBRIS_SCENE_MARGIN_PX`、`CGL_DEBRIS_FLOOR_STEP_PX`、`CGL_DEBRIS_SHADOW_MIN_Z_Q4`。
+发射器：`CGL_CFG_EMITTER`、`CGL_EMITTER_SCREEN_W/H`、`CGL_EMITTER_MAX`、`CGL_EMITTER_RAMP_STOPS`，以及引擎常量 `CGL_EMITTER_SHIFT/ONE`、`CGL_EMITTER_PX(v)`、`CGL_EMITTER_RGB565(r,g,b)`、`CGL_EMITTER_TURN/UP/DOWN`、`CGL_EMITTER_SHAPE_*`、`CGL_EMITTER_DRAW_*`、`CGL_EMITTER_COLLIDER_*`、`CGL_EMITTER_HIT_*`、`CGL_EMITTER_PF_*`、`CGL_EMITTER_STORAGE_BYTES(n)`。
 重力球：`CGL_CFG_BOUNCE`、`CGL_BOUNCE_RADIUS_PX`、`CGL_BOUNCE_GRAVITY_Q4`、`CGL_BOUNCE_RESTITUTION_Q8`、`CGL_BOUNCE_SPAWN_INSET_PX`、`CGL_BOUNCE_SPAWN_VX_Q4`、`CGL_BOUNCE_SPAWN_VY_Q4`、`CGL_BOUNCE_DRAW_R_PX`。
 
 **定点格式**
@@ -3432,6 +4846,19 @@ void app_run(void)
 | `cgl_widget_alpha_dropped()` | "设置了 alpha 但未生效"的累计次数（单位：每条带 × 每次遍历），正常为 0 |
 | `cgl_widget_children_dropped()` | 因父控件子数超限而被拒绝的 `add_child()` 次数，正常为 0 |
 | `cgl_bar_range_rejected()` | 被拒绝的条形范围设置次数，正常为 0 |
+| `cgl_slider_range_rejected()` | 被拒绝的滑条范围设置次数（所有滑条共用一个计数器），正常为 0 |
+| `cgl_touch_gestures()` | 识别器累计投递的手势数（所有类型、所有实例） |
+| `cgl_button_clicks()` | 所有按钮累计触发的点击次数（"按钮到底有没有响应"变成主机测试可读的数字） |
+| `cgl_gradient_stops_dropped()` | `cgl_gradient_add_stop()` 被拒绝的次数（表满，或位置倒退）；正常为 0 |
+| `cgl_layout_overflow()` | 布局调用把控件放到给定 box 之外的条目数；正常为 0 |
+| `cgl_layout_rejected()` | 被整体拒绝的布局**调用**数（退化网格，或条目多于格子）；正常为 0 |
+| `cgl_blur_band_clipped()` | 垂直窗口被**带边界**（而不是矩形自身边界）限制住的 `cgl_canvas_box_blur()` 调用次数。区域高于一条带时非零是正常的——见 23.3——为 0 则说明这次模糊是精确的 |
+| `cgl_blur_rejected()` | 被拒绝的模糊调用次数（半径超上限、在 warp 下请求像素模糊、或半径为 0 的软圆盘），正常为 0 |
+| `cgl_emitter_rejected()` | 被拒绝的发射器描述符设置与色标（寿命/速度/不透明度越界、未知的发射形状或绘制模式、色标非升序），正常为 0 |
+| `cgl_emitter_dropped(e)` | 因池满被拒绝的累积生成次数。非零意味着池子对当前速率太小，效果正在变稀而其它地方不会说出来 |
+| `cgl_emitter_died(e)` | 累积被清除的粒子数：寿命耗尽、被边界剔除、或被碰撞回调杀死 |
+| `cgl_emitter_collisions(e)` | 进入碰撞区域的累积**次数**——每个粒子每次进入算一次，不是每步一次。与 `cgl_emitter_spawned()` 对比即可回答"火星到底有没有落到地板上" |
+| `cgl_emitter_spawned(e)` / `steps(e)` / `active(e)` / `max_active(e)` | 累积出生数 / 累积逻辑步数 / 当前活粒子数 / 池的使用峰值 |
 | `cgl_arc_range_rejected()` | 被拒绝的仪表范围设置次数，正常为 0 |
 | `cgl_display_t::frame_id` | 已推送到面板的帧数（**不是**帧率） |
 | `cgl_display_t::bands` | 累计推送的条带数（整屏一次为 `CGL_CFG_SCREEN_H / CGL_CFG_BAND_H` 向上取整） |
@@ -3439,16 +4866,30 @@ void app_run(void)
 | `cgl_particles_active(s)` / `max_active(s)` / `tick(s)` | 当前存活粒子数 / 本轮峰值 / 本轮已跑逻辑步数 |
 | `cgl_debris_dot_count(d)` / `active_dots(d)` / `ball_index(d)` | 上次构建放置的点数 / 仍在仿真域内的点数 / 池中重球索引 |
 | `cgl_bounce_bounces(b)` / `area_rejected(b)` / `max_speed_q4(b)` | 累计撞墙次数 / 被拒绝的场地次数 / 历史最大速度 |
+| `cgl_page_nav_reversals(n)` | **中途被反向**、因而从未完成的转场次数。`cgl_page_nav_transitions()` 刻意不计入它们，所以"转场计数比按键次数少"有一个答案；正常为 0（第 28.2 节） |
 | `cgl_watch_frames(w)` | 表盘收到的帧调用次数 |
 | `cgl_watch_reveal_value(w)` / `pulse_value(w)` | 入场进度 Q8 / 分钟闪光强度 Q8 |
 | `cgl_arc_gauge_tip(g)` / `sweep(g)` | 当前扫掠终点 / 当前扫掠长度（角度单位） |
+| `cgl_phys2d_spring_rejected()` | 被拒绝的 `cgl_phys2d_spring_add()` / `_set()` 次数——池满、本构建没有池、自环、静止长度为负、索引超出 `count`；正常为 0（**每个构建都占 8 字节 `.bss`**，见 25.6） |
+| `cgl_phys2d_time_clamped()` | 实参超过实时而被钳制的 `cgl_phys2d_set_time_scale()` 次数；正常为 0 |
+| `cgl_phys2d_capsule_rejected()` | 被拒绝的 `cgl_phys2d_capsule_add()` / `_set()` 次数——池满、本构建没有池、半径为负、半径超过 `CGL_PHYS2D_CAPSULE_MAX_R_Q4`、端点超出 `CGL_PHYS2D_CAPSULE_LIMIT_Q4`；正常为 0 |
+| `cgl_icon_rejected()` | 因为传 0 或超过 `CGL_CFG_ICON_MAX_SCALE` 而被拒绝的 `cgl_icon_set_scale()` 次数；正常为 0 |
+| `cgl_image_rejected()` | 被拒绝的图片操作数（越界的 `set_scale()`、空或不可达的 `cgl_img_sub()` 矩形）。正常为 0 |
+| `cgl_sprite_rejected()` | 被拒绝的精灵操作数（除不尽的格子尺寸、零格子、无表、越界缩放）。正常为 0 |
+| `cgl_list_rejected()` | 被拒绝的列表请求次数——`cgl_list_select()` 超出最后一行，或 `cgl_list_set_items()` 传 NULL 数组却要求显示行。**自动钳制**（滚动范围、条目变少后的游标）**不**计入；正常为 0 |
+| `cgl_phys2d_t::step` | 真正跑过的仿真**子步**数（不是调用次数）。它同时是深度排序的戳记，所以冻结的世界不会重排 |
+| `cgl_phys2d_t::time_accum` / `cgl_phys2d_time_accum(w)` | 子步余数，恒小于 256。用它看一个被放慢的世界离下一次子步还有多远 |
 
 ---
 
 ## 附录 D 改动定位速查
 
 "我想改 X 应该去哪里"的一览表。路径为仓库内路径；`examples/common/App/` 是示例应用（应用层的写法示范，不是框架的一部分）。
-
+| 显示一张图片 | `include/cytgl/cgl_image.h` 的 `cgl_img_t` + `cgl_image_draw()`（或 `cgl_image_t` 控件）；资产用 `tools/mkbmp.py` 烘焙（第 29 章） |
+| 换一张图的存储格式 / 尺寸 | 改 `tools/mkbmp.py` 的 `--format` / `--scale` 并**重新烘焙**——固件不做重采样（第 29.4 节） |
+| 做会动的精灵 | `cgl_sprite_set_sheet()` + `cgl_sprite_set_playing()`；帧数由条带与格子尺寸**推导**，格子除不尽会被拒绝并计数（第 29.7 节） |
+| 让"双击打开选中项"在任何页面可用 | 页面处理 `CGL_EV_KEY_DOUBLE` 即可；它是孤零零一个事件、后面什么都没有，导航器从不介入（第 29.8 节） |
+| **不构建**图片演示页 
 | 我想改 | 去哪里 |
 |---|---|
 | 默认前景/背景/强调色 | `include/cytgl/cytgl_config.h`（`CGL_CFG_BG_COLOR` 等），以及各页面 `*_create()` 中的配色宏 |
@@ -3459,6 +4900,8 @@ void app_run(void)
 | 新增一个控件 | 见第 16.1 节 |
 | 新增一个页面 | 见第 13.7 节：一个 `*_attach()` 函数、一个对象成员、页面表里一行 |
 | 物理参数 / 点阵几何 | `include/ext/cgl_phys2d_config.h`（可覆盖的 `#ifndef`）与 `include/ext/cgl_debris_config.h` 顶部的几何旋钮 |
+| 让世界变慢、冻结，或把两个刚体绑在一起 | `cgl_phys2d_set_time_scale()` + `cgl_phys2d_advance()`，以及把 `CGL_PHYS2D_MAX_SPRINGS` 提到 0 以上再调 `cgl_phys2d_spring_add()`（第 25 章）。约束池是**布局**开关，必须放进构建系统，不能只在某个编译单元里定义 |
+| 给关卡加墙、挡板、赛道分隔（一条粗线段形状的静态障碍） | 把 `CGL_PHYS2D_MAX_CAPSULES` 提到 0 以上再调 `cgl_phys2d_capsule_add()`（第 26 章）。它同样只走构建系统；与弹簧不同的是它**不引用任何刚体**，所以加入顺序无所谓。要让障碍移动就把两个端点重新设一遍——那是位置搬运，不会把速度传给刚体 |
 | 相机与伪 3D | `include/ext/cgl_iso2d_config.h`（`CGL_ISO2D_*`）与 `CGL_DEBRIS_SCENE_STYLE` |
 | 粒子效果：池大小、排序桶、颜色 | `include/ext/cgl_particles_config.h`（`CGL_PARTICLES_MAX`、`CGL_PARTICLES_BUCKETS`）与引擎头文件中的相机/仿真旋钮；颜色是 `cgl_particles_view_draw_band()` 的参数 |
 | 碎裂效果：网格、重球、静止时间、相机拟合、调色板 | `include/ext/cgl_debris_config.h`（`CGL_DEBRIS_*`）；调色板是 `cgl_debris_view_draw()` 的参数 |
@@ -3479,7 +4922,7 @@ void app_run(void)
 ### E.1 自测四问
 
 1. 宿主渲染测试通过了吗？打开 `frame00.ppm` 之类的新快照，看过新布局了吗？
-2. 物理相关测试通过了吗（`logo_test` / `bounce_test` / `cgl_bounce_test` / `cgl_iso2d_test`）？
+2. 物理与演示页测试通过了吗（`logo_test` / `bounce_test` / `cgl_bounce_test` / `cgl_iso2d_test` / `phys2d_time_test` / `phys2d_spring_test` / `phys2d_capsule_test` / `showcase_test`）？
 3. 新控件在 `draw` 中**填满了自己的 frame** 吗？（否则会残留上一帧内容）
 4. setter 做到"仅在值真的变化时才 `invalidate`"了吗？（否则每帧多画一整条带）
 
@@ -3499,8 +4942,11 @@ void app_run(void)
 | `CGL_CFG_SCREEN_W/H` | 面板驱动的模式表（可见区偏移与 MADCTL）；`cgl_screen_init()` 的几何校验；位图生成工具的网格上限 |
 | `CGL_CFG_CLOCK_STEP_MS` | 物理速度（`CGL_DEBRIS_SETTLE_MS` 不受影响，它按毫秒累加） |
 | `CGL_DEBRIS_STEP_Q4` / 点距 / 点径 | `include/ext/cgl_debris_config.h` 顶部的几何注释；位图生成工具推导出的网格上限；三者必须成对调整 |
+| 任一页面的**每帧绘制量**（多一个全屏画笔、多一个发射器层、把线性渐变换成径向） | 重跑 `perf_probe`（`cmake --build build/host --target perf_probe`）：每帧像素数 × 16 / 62 MBits/s 就是总线的毫秒数，拿它对照 16.6 ms 预算；手册 28.6 的两张表是基准。别忘了**带**渲染器会把一个控件按它落进的受损带数重复计费——所以“画得小一点”通常不等于“便宜一点” |
 | `CGL_BOUNCE_GRAVITY_Q4` / `CGL_BOUNCE_RESTITUTION_Q8` / `CGL_BOUNCE_RADIUS_PX` | 示例应用的调参表；`cgl_bounce_test` 打印的弹跳次数与能量（默认值就是为它们选的） |
 | `CGL_PHYS2D_MAX_BODIES` | 位图生成工具的亮点预算；RAM 占用（16 B + 2 B 每刚体）；**`CGL_ISO2D_MAX_POINTS`**——它必须不小于池容量，否则桥中的 `_Static_assert` 直接失败（留大只是浪费每个空槽 2 B） |
+| `CGL_PHYS2D_MAX_SPRINGS` | **RAM**，每条约束 10 B 再加 2 B（`cgl_phys2d_t` 会变大，而在参考应用里那个 union 分支是链接器要找的）：随附的 32 KB G431 构建还剩 80 B，而 8 条约束要 84 B，所以提这个旋钮意味着先去别处腾 RAM。它同时是**构建级布局**开关——一个二进制一个值，和 `CGL_PHYS2D_USER_STORAGE` 一样 |
+| `CGL_PHYS2D_TIME_ONE` / `CGL_PHYS2D_MAX_VELOCITY` | 前者是"表示实时"的那个缩放（改它等于重新定义所有存下来的缩放值）；后者是衡量软弹簧可用刚度范围的那条上限（25.3 节），所以重新调它也就改变了"不会爆炸的弹簧"是什么意思 |
 | `CGL_CFG_LABEL_MAX_TEXT` | RAM 占用（示例中约 25 个标签各自持有一份缓冲） |
 | 条高 `BAR_H` / 字号 | 示例应用点数阵卡的布局；位图生成工具的视口推导 |
 | 徽标 artwork | 生成的 `logo_bitmap.h` 头部注释（自动生成）；亮点总数（示例中为 480） |

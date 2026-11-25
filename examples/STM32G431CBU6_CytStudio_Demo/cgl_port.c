@@ -135,6 +135,17 @@ static int port__board_init(void *user)
  *   confirm; if only KEY_LONG were posted, every page would have to write its own
  *   "go back". Posting both means a page only has to declare which one it cares
  *   about.
+ *
+ * * A double tap posts **one** event and nothing else: CGL_EV_KEY_DOUBLE, with no
+ *   CGL_EV_KEY_UP in front of it and no CGL_EV_BACK behind it.
+ *
+ *   Both halves of that are load-bearing. board_key.c **replaces** the second UP
+ *   rather than following it, so a page that treats UP as an action ("move the
+ *   cursor") cannot have that action applied twice by one double tap. And no BACK
+ *   follows, which is what lets a page use a double tap as "open the selected
+ *   item" **at any stack depth**: the reason the navigator needed `long_handled`
+ *   (so that a page acting on the KEY_LONG half would also own the BACK half) does
+ *   not arise for a gesture that arrives as one event with nothing behind it.
  */
 static void port__poll_input(void *user, uint32_t dt_ms)
 {
@@ -164,6 +175,14 @@ static void port__poll_input(void *user, uint32_t dt_ms)
         break;
     case BOARD_KEY_UP:
         ev.kind = (uint8_t)CGL_EV_KEY_UP;
+        break;
+    case BOARD_KEY_DOUBLE:
+        /* The second release of a pair. It arrives as its **own** event, with no
+           CGL_EV_KEY_UP in front of it (board_key.c replaces that UP), and --
+           unlike KEY_LONG -- it is followed by **no** CGL_EV_BACK. That is what
+           makes it usable as "open the selected item" at any stack depth: there is
+           no second event here for the navigator to interpret as "leave". */
+        ev.kind = (uint8_t)CGL_EV_KEY_DOUBLE;
         break;
     case BOARD_KEY_LONG:
     default:

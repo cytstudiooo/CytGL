@@ -27,7 +27,13 @@ typedef struct
     uint32_t hold_ms;   /**< time since the debounced press was confirmed      */
     uint32_t repeat_ms; /**< time since the last repeat                        */
     uint8_t long_sent;  /**< LONG has already been sent (once per press)       */
-    uint32_t presses;
+    uint8_t click_armed;/**< a short release is waiting for a partner; the window
+                               clears it when it closes, so the age below can never
+                               re-arm one that already expired                */
+    uint16_t click_ms;  /**< ms since that release, only meaningful while armed
+                               and never allowed to exceed the window         */
+    uint8_t presses;
+    uint16_t doubles;   /**< double taps seen (wraps; an observation counter)  */
 } key_state_t;
 
 static key_state_t s_key;
@@ -40,7 +46,10 @@ void board_key_reset_state(void)
     s_key.hold_ms = 0u;
     s_key.repeat_ms = 0u;
     s_key.long_sent = 0u;
+    s_key.click_armed = 0u;
+    s_key.click_ms = 0u;
     s_key.presses = 0u;
+    s_key.doubles = 0u;
 }
 
 void board_key_init(void)
@@ -90,7 +99,36 @@ board_key_event_t board_key_poll(uint32_t dt_ms)
         }
         else
         {
-            ev = BOARD_KEY_UP;
+            /* --- release: UP, or DOUBLE when this press closes a pair --------
+               This is the **only** place that decides whether a press was a tap,
+               and therefore the only place that decides whether it may pair. Both
+               halves of that decision are here, deliberately, and nowhere else:
+               `long_sent` says the press was a hold (a hold is a hold -- letting it
+               pair would turn "press and hold, then press once more" into an
+               accidental double tap), and `click_armed` says a previous release is
+               still inside its window (the window clears the flag itself, step 3, so
+               there is no age comparison here and no way for two copies of the same
+               rule to disagree).
+
+               Doing it at the release rather than on the press is also what makes
+               `click_ms` meaningful: the release is the first moment "this was a
+               tap" is known, and therefore the timestamp a partner is measured from. */
+            if ((s_key.long_sent == 0u) && (s_key.click_armed != 0u))
+            {
+                s_key.click_armed = 0u;
+                s_key.doubles++;
+                ev = BOARD_KEY_DOUBLE;
+            }
+            else
+            {
+                /* Arms only a short press; a hold consumes the pending partner
+                   instead of adding one. */
+                s_key.click_armed = (uint8_t)((s_key.long_sent == 0u) ? 1u : 0u);
+                ev = BOARD_KEY_UP;
+            }
+            /* The gap restarts here: this release is the timestamp a partner is
+               measured from, which is why the window is release-to-press. */
+            s_key.click_ms = 0u;
         }
     }
 
@@ -105,6 +143,12 @@ board_key_event_t board_key_poll(uint32_t dt_ms)
             {
                 s_key.long_sent = 1u;
                 s_key.repeat_ms = 0u;
+                /* Note what is **not** here: no `click_armed = 0`. A hold cannot be
+                   half a double tap, but that is enforced once, at the release,
+                   where `long_sent` is read -- not here as well. Two copies of one
+                   rule is how they come to disagree: with both in place, deleting
+                   either one still passes every test here, which is exactly the
+                   shape of code where the next edit removes the wrong one. */
                 ev = BOARD_KEY_LONG;
             }
         }
@@ -116,6 +160,33 @@ board_key_event_t board_key_poll(uint32_t dt_ms)
                 s_key.repeat_ms = 0u;
                 ev = BOARD_KEY_REPEAT;
             }
+        }
+    }
+    /* --- 3) the double-tap window: how long ago was that release? ----------- */
+    /* Runs only while the key is **up**, and **drops** the partner when the window
+       closes instead of letting a counter run past it. That is the whole reason the
+       window is a flag plus an age rather than just an age: an age kept counting in
+       a uint16_t would wrap back under BOARD_KEY_DOUBLE_MS and re-arm a partner
+       that expired minutes ago -- a phantom double tap out of nowhere. (This is not
+       hypothetical: clamping the age *at* the window instead, which looks
+       equivalent, makes the release test `age <= DOUBLE_MS` true forever, and the
+       window then never expires at all. tests/board_key_host_test.c pins both.)
+
+       The comparison is `>`, not `>=`, so a partner arriving at exactly
+       BOARD_KEY_DOUBLE_MS still pairs. */
+    else if (s_key.click_armed != 0u)
+    {
+        /* uint32_t intermediate: a large dt_ms must not wrap the uint16_t age. */
+        const uint32_t gap = (uint32_t)s_key.click_ms +
+                             ((dt_ms > 0xFFFFu) ? 0xFFFFu : dt_ms);
+
+        if (gap > (uint32_t)BOARD_KEY_DOUBLE_MS)
+        {
+            s_key.click_armed = 0u; /* too late; this release will never be answered */
+        }
+        else
+        {
+            s_key.click_ms = (uint16_t)gap;
         }
     }
 
@@ -135,4 +206,9 @@ uint32_t board_key_hold_ms(void)
 uint32_t board_key_presses(void)
 {
     return s_key.presses;
+}
+
+uint32_t board_key_doubles(void)
+{
+    return s_key.doubles;
 }

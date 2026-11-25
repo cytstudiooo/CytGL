@@ -75,12 +75,22 @@ set(CYTGL_SOURCES
     src/core/cgl_panel.c
     src/core/cgl_label.c
     src/core/cgl_bar.c
+    src/core/cgl_gradient.c
+    src/core/cgl_blur.c
+    src/core/cgl_button.c
+    src/core/cgl_slider.c
+    src/core/cgl_toggle.c
+    src/core/cgl_icon.c
+    src/core/cgl_image.c
+    src/core/cgl_list.c
     src/core/cgl_arc.c
     src/core/cgl_watch.c
     src/core/cgl_watch_dial.c
     src/core/cgl_time.c
     src/core/cgl_anim.c
+    src/core/cgl_touch.c
     src/core/cgl_page.c
+    src/core/cgl_layout.c
     src/core/cgl_screen.c
     # --- render ---------------------------------------------------------------
     src/render/cgl_display.c

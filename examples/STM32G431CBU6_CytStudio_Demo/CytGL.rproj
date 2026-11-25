@@ -4,27 +4,41 @@
         "ARM::CMSIS.CORE"
     ],
     "CompileLevel": "-O2",
-    "CompilerType": "GCC",
+    "CompilerType": "LLVM",
     "Core": "cortex-m4",
     "CppStandard": "c++14",
-    "DebugDdfPath": "$(TOOLKIT_DIR)/Arm/Packs/Keil/STM32G4xx_DFP/2.2.0/CMSIS/SVD/STM32G431.svd",
-    "DebugDriver": "J-Link",
+    "CustomCompileFlags": "",
+    "CustomWarningFlags": "",
+    "DebugDdfPath": "$(TOOLKIT_DIR)/Arm/Packs/Keil/STM32H5xx_DFP/2.3.1/CMSIS/SVD/STM32H563.svd",
+    "DebugDriver": "Virt-Simulator",
     "DebugInterface": "SWD",
     "DebugOverrideDdf": false,
     "DebugRunTo": "main",
     "DebugRunToEn": true,
-    "DebugSpeed": 4000,
+    "DebugSpeed": 40000,
     "Defines": [
         {
             "key": "USE_HAL_DRIVER",
             "value": ""
         },
         {
+            "key": "APP_FX_FLIPCLOCK",
+            "value": "0"
+        },
+        {
+            "key": "APP_FX_SHOWCASE",
+            "value": "0"
+        },
+        {
+            "key": "APP_FX_IMAGE",
+            "value": "0"
+        },
+        {
             "key": "STM32G431xx",
             "value": ""
         }
     ],
-    "Devices": "STM32G431CB",
+    "Devices": "STM32G431CBTx",
     "FPU": 2,
     "Flag_FuncSections": true,
     "Flag_NoBuiltin": false,
@@ -47,7 +61,8 @@
     "Flag_WunreachableCode": false,
     "FlashRamBase": 536870912,
     "FlashRamSize": 32768,
-    "GccPath": "C:/Program Files (x86)/Arm GNU Toolchain arm-none-eabi/14.3 rel1/bin",
+    "FpuType": "auto",
+    "GccPath": "/Applications/ArmGNUToolchain/14.3.rel1/arm-none-eabi/bin",
     "IncludePaths": [
         "Drivers/CMSIS/Include",
         "Drivers/STM32G4xx_HAL_Driver/Inc",
@@ -64,7 +79,9 @@
     "InjectHeap": false,
     "InjectStubs": false,
     "InjectTls": false,
-    "JlinkPath": "C:/Program Files/SEGGER/JLink_V942",
+    "JLinkSerial": 0,
+    "JlinkPath": "/Applications/SEGGER/JLink_V968",
+    "JlinkUseBuiltinFlm": true,
     "Libraries": [
     ],
     "Library_En": 0,
@@ -90,6 +107,32 @@
         "../../src/render",
         "../../src/port"
     ],
-    "UseBuiltinFlm": false,
+    "TidyDiagDebounceMs": 2000,
+    "TidyDiagEnabled": true,
+    "TidyDiagExclusions": [
+        "-cppcoreguidelines-owning-memory",
+        "-readability-magic-numbers",
+        "-cppcoreguidelines-avoid-magic-numbers"
+    ],
+    "TidyDiagExtraChecks": "",
+    "TidyDiagGroups": [
+        "clang-analyzer-*",
+        "bugprone-*",
+        "cert-*",
+        "hicpp-*",
+        "misra-*",
+        "performance-*",
+        "concurrency-*",
+        "portability-*",
+        "readability-*",
+        "cppcoreguidelines-*"
+    ],
+    "TidyDiagMaxCount": 200,
+    "TidyDiagPath": "",
+    "TidyDiagShowNotes": false,
+    "TidyDiagTimeoutSec": 30,
+    "TidyDiagUseBaseline": true,
+    "TidyDiagUseProjectConfig": false,
+    "UseBuiltinFlm": true,
     "UseCmsisComponents": false
 }

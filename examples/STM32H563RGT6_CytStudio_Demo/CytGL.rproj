@@ -3,27 +3,49 @@
     "CmsisComponents": [
     ],
     "CompileLevel": "-O2",
-    "CompilerType": "GCC",
+    "CompilerType": "LLVM",
     "Core": "cortex-m33",
     "CppStandard": "c++14",
-    "DebugDdfPath": "$(TOOLKIT_DIR)/config/debugger/ST/STM32H563RG.cytedesc",
-    "DebugDriver": "J-Link",
+    "CustomCompileFlags": "",
+    "CustomWarningFlags": "",
+    "DebugDdfPath": "$(TOOLKIT_DIR)/Arm/Packs/Keil/STM32H5xx_DFP/2.3.1/CMSIS/SVD/STM32H563.svd",
+    "DebugDriver": "DAPLink",
     "DebugInterface": "SWD",
     "DebugOverrideDdf": false,
     "DebugRunTo": "main",
     "DebugRunToEn": true,
-    "DebugSpeed": 4000,
+    "DebugSpeed": 40000,
     "Defines": [
         {
             "key": "USE_HAL_DRIVER",
             "value": ""
         },
         {
+            "key": "APP_FX_FLIPCLOCK",
+            "value": "1"
+        },
+        {
+            "key": "APP_FX_SHOWCASE",
+            "value": "1"
+        },
+        {
+            "key": "APP_FX_IMAGE",
+            "value": "1"
+        },
+        {
+            "key": "CGL_PHYS2D_MAX_CAPSULES",
+            "value": "8"
+        },
+        {
+            "key": "CGL_PHYS2D_MAX_SPRINGS",
+            "value": "8"
+        },
+        {
             "key": "STM32H563xx",
             "value": ""
         }
     ],
-    "Devices": "STM32H563RG",
+    "Devices": "STM32H563RGTx",
     "FPU": 2,
     "Flag_FuncSections": true,
     "Flag_NoBuiltin": false,
@@ -45,8 +67,9 @@
     "Flag_Wshadow": false,
     "Flag_WunreachableCode": false,
     "FlashRamBase": 536870912,
-    "FlashRamSize": 131072,
-    "GccPath": "C:/Program Files (x86)/Arm GNU Toolchain arm-none-eabi/14.3 rel1/bin",
+    "FlashRamSize": 262144,
+    "FpuType": "auto",
+    "GccPath": "/Applications/ArmGNUToolchain/14.3.rel1/arm-none-eabi/bin",
     "IncludePaths": [
         "Core/Inc",
         "Drivers/CMSIS/Include",
@@ -63,7 +86,9 @@
     "InjectHeap": false,
     "InjectStubs": false,
     "InjectTls": false,
-    "JlinkPath": "C:/Program Files/SEGGER/JLink_V942",
+    "JLinkSerial": 0,
+    "JlinkPath": "/Applications/SEGGER/JLink_V968",
+    "JlinkUseBuiltinFlm": false,
     "Libraries": [
     ],
     "Library_En": 0,
@@ -89,6 +114,32 @@
         "../../src/render",
         "../../src/port"
     ],
-    "UseBuiltinFlm": false,
+    "TidyDiagDebounceMs": 2000,
+    "TidyDiagEnabled": true,
+    "TidyDiagExclusions": [
+        "-cppcoreguidelines-owning-memory",
+        "-readability-magic-numbers",
+        "-cppcoreguidelines-avoid-magic-numbers"
+    ],
+    "TidyDiagExtraChecks": "",
+    "TidyDiagGroups": [
+        "clang-analyzer-*",
+        "bugprone-*",
+        "cert-*",
+        "hicpp-*",
+        "misra-*",
+        "performance-*",
+        "concurrency-*",
+        "portability-*",
+        "readability-*",
+        "cppcoreguidelines-*"
+    ],
+    "TidyDiagMaxCount": 200,
+    "TidyDiagPath": "",
+    "TidyDiagShowNotes": false,
+    "TidyDiagTimeoutSec": 30,
+    "TidyDiagUseBaseline": true,
+    "TidyDiagUseProjectConfig": false,
+    "UseBuiltinFlm": true,
     "UseCmsisComponents": false
 }

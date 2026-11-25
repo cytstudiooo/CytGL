@@ -223,6 +223,81 @@
 #endif
 
 /* -------------------------------------------------------------------------- */
+/* Soft constraints (springs)                                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Spring pool size -- how many distance constraints a world may carry.
+ *
+ * **0 (the default) means "this build has no springs at all"**, and that is not a
+ * degenerate case to be worked around: the array, the pass that applies it and the
+ * counters all disappear (`#if`), so a world that does not ask for constraints
+ * pays exactly nothing -- no bytes of RAM and no instructions. The constraint API
+ * still *links* (the functions are compiled, they just refuse and count), so a
+ * caller that flips the knob on does not also have to guard its own call sites
+ * behind the same macro.
+ *
+ * Why the pool is not part of `cgl_phys2d_t`'s published size: the demo's world is
+ * a union arm (`smash_storage_t`, see `examples/common/App/app_page_smash.h`) whose
+ * total is what the linker has to find. A constraint array that the scene never
+ * uses would enlarge that arm and push the union past the particle engine's arm for
+ * no reason at all. A knob that defaults to "absent" is the only shape that costs
+ * the reference application nothing while still shipping the feature.
+ *
+ * Cost per spring is `sizeof(cgl_phys2d_spring_t)` (10 B on every target this
+ * module supports: four `int16_t`/`uint16_t` plus two `uint8_t`), plus the
+ * `spring_count` that only exists when the pool is non-empty.
+ *
+ * What to set it to: one per link you want to hold. There is no per-spring
+ * "activated" bookkeeping beyond the slot being free (`a < 0`), so the pool is
+ * exactly "the number of constraints that may be live at the same time", not a
+ * budget to be guessed at.
+ */
+#ifndef CGL_PHYS2D_MAX_SPRINGS
+#define CGL_PHYS2D_MAX_SPRINGS 0
+#endif
+
+/* -------------------------------------------------------------------------- */
+/* Static capsules (barriers)                                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Capsule pool size -- how many static capsule barriers a world may carry.
+ *
+ * **0 (the default) means "this build has no capsules at all"**, exactly like
+ * `CGL_PHYS2D_MAX_SPRINGS`: the array, the pass and the counter all disappear
+ * (`#if`), so a world that does not ask for barriers pays nothing at all -- no RAM
+ * and no instructions -- while the API still links and refuses.
+ *
+ * A capsule is a **segment with a radius** (the shape a thick line traces), and it
+ * is static **by construction**. That is a limit of the world and not a
+ * simplification: bodies here have infinite moment of inertia (they never rotate,
+ * see `cgl_phys2d.h`), so a *dynamic* capsule hit off centre could not be given a
+ * sensible angular response -- it would just be a circle with a strange collision
+ * volume. What the world *can* express, and what the shape is for, is the other
+ * side of the contact: a wall, a bumper, a lane divider, a ramp in plan view. A
+ * caller that wants one of those to move sets its endpoints again; the solver reads
+ * the new pose on the next step and pushes out whatever it now covers.
+ *
+ * Why it is not a body, and not in the grid
+ * ----------------------------------------
+ * The broad phase inserts a body at its **centre**, which is one cell. A segment
+ * covers many, and the 5-neighbour forward scan that makes every circle pair come
+ * up exactly once has no way to say "this pair shares two cells". The answer is not
+ * a bigger scan but *not putting the segment in the grid at all*: barriers are few
+ * (the walls of a level), so the pass is a plain loop over the bodies behind an
+ * exact AABB reject. This knob is therefore "the walls of a level", not a budget to
+ * grow -- see the derivation in the manual, chapter 26.
+ *
+ * Cost per capsule is `sizeof(cgl_phys2d_capsule_t)` (10 B on every target this
+ * module supports: five `int16_t`), plus the `capsule_count` that only exists when
+ * the pool is non-empty.
+ */
+#ifndef CGL_PHYS2D_MAX_CAPSULES
+#define CGL_PHYS2D_MAX_CAPSULES 0
+#endif
+
+/* -------------------------------------------------------------------------- */
 /* Physics tuning                                                             */
 /* -------------------------------------------------------------------------- */
 

@@ -206,6 +206,40 @@ uint16_t cgl_angle_deg(cgl_angle_t a)
     return (uint16_t)(((uint32_t)a * 45u) >> 13);
 }
 
+int32_t cgl_math_value_q8(int32_t vmin, int32_t vmax, uint16_t t_q8)
+{
+    uint32_t span;
+    uint32_t off;
+
+    if (vmax <= vmin)
+    {
+        return vmin; /* a rejected range answers something rather than dividing by 0 */
+    }
+    if (t_q8 == 0u)
+    {
+        return vmin;
+    }
+    if (t_q8 >= 256u)
+    {
+        return vmax;
+    }
+
+    span = (uint32_t)vmax - (uint32_t)vmin;
+    /* floor(span * t / 256) without ever forming `span * t`:
+         span = (span >> 8) * 256 + (span & 0xFF)
+       so
+         span * t / 256 = (span >> 8) * t + (span & 0xFF) * t / 256
+       The first product is at most (2^24 - 1) * 256 and the second at most
+       255 * 256, so both fit in 32 bits for every range the type allows --
+       which is the whole point, because `span * t` does not. */
+    off = ((span >> 8) * (uint32_t)t_q8) + (((span & 0xFFu) * (uint32_t)t_q8) >> 8);
+    if (off > span)
+    {
+        off = span; /* unreachable for t <= 255; kept so the function is total */
+    }
+    return (int32_t)((uint32_t)vmin + off);
+}
+
 uint32_t cgl_math_isqrt(uint32_t v)
 {
     /* Digit-by-digit (restoring) square root: one bit of the root per iteration.

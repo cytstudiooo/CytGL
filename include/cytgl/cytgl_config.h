@@ -119,6 +119,181 @@ _Static_assert(CGL_CFG_ALPHA_BYTES <= CGL_CFG_ALPHA_BUDGET,
  * ------------------------------------------------------------------------ */
 #define CGL_CFG_LABEL_MAX_TEXT 32 /* including the terminating NUL */
 
+/* Maximum number of colour stops in one `cgl_gradient_t` (cgl_gradient.h).
+   The stop table is an array **inside** the descriptor so that a ramp can be a
+   `static const` in flash and a widget only stores a pointer to it, which
+   means this number is a per-descriptor price, not a per-widget one: 4 stops
+   cost 2 + 4x4 = 18 B of flash per ramp and nothing at all in RAM.
+
+   Four is enough for every ramp the framework itself draws (a two-colour
+   button, a three-colour flame for the particle engine, a four-colour
+   "cold -> warm -> hot" gauge); a caller who needs more is describing a
+   texture, not a gradient.
+
+   Adding a stop beyond this is **rejected and counted**
+   (cgl_gradient_stops_dropped()), not silently dropped. */
+#ifndef CGL_CFG_GRADIENT_STOPS
+#define CGL_CFG_GRADIENT_STOPS 4
+#endif
+
+/* Ordered dithering of gradient fills (cgl_gradient.h).
+   1 = on (the default), 0 = off.
+
+   An RGB565 panel has 32/64/32 levels per channel, so a ramp that only spans a
+   handful of them -- a dim backdrop is the usual case -- comes out as a stack of
+   flat bands several rows tall instead of a gradient. Dithering spends the
+   *sub-LSB* remainder that `cgl_color_lerp_q8()` currently throws away: each
+   channel is truncated at a threshold taken from a 4x4 Bayer matrix indexed by
+   the **absolute screen** pixel, so a fractional value turns into a mix of the
+   two levels it sits between.
+
+   Two properties make it free in the cases that matter:
+
+     - a value that lands exactly on a level is **not** touched at all (the
+       threshold only reaches into the last 1/256 of a level), so flat fills and
+       the ends of a ramp stay bit-identical to the undithered result;
+     - the threshold is a pure function of (screen x, screen y), which is what a
+       band renderer needs: a band is CGL_CFG_BAND_H rows and the tree is
+       repainted per band, so any dither that carried state across rows
+       (error diffusion) would come out differently depending on which band a
+       row happened to be drawn in.
+
+   Cost: 16 B of **flash** (the matrix, `static const`) and no RAM. Per pixel it
+   is a table load and three adds; the vertical ramp still computes only one
+   colour per row and then stores four pre-packed variants. */
+#ifndef CGL_CFG_GRADIENT_DITHER
+#define CGL_CFG_GRADIENT_DITHER 1
+#endif
+
+/* Text buffer of **each** cgl_button_t (statically allocated, no heap).
+   Deliberately shorter than a label's: a button caption is "OK", "Back",
+   "Start", never a sentence, and a button is one of the few widgets a page
+   owns several of, so the 16 B saved per button is paid back four or five
+   times over on a menu page. */
+#ifndef CGL_CFG_BUTTON_MAX_TEXT
+#define CGL_CFG_BUTTON_MAX_TEXT 16 /* including the terminating NUL */
+#endif
+
+/* Largest radius `cgl_canvas_box_blur()` will accept (cgl_blur.h).
+   The sliding window of one pass lives in a stack array of that many pixels, so
+   this number is a real bound and not a suggestion: 2*16+1 = 33 pixels = 66 B of
+   stack, transient (one pass, one row), and it is the same array for the
+   horizontal and the vertical pass. A radius beyond it is **rejected and
+   counted** (cgl_blur_rejected()) rather than clamped, because a blur that
+   quietly came out sharper than asked for is indistinguishable from "the
+   parameter did not do anything".
+
+   Sixteen is also about where a *single* box pass stops reading as a blur and
+   starts reading as a smear; the three passes CGL_CFG_BLUR_PASSES runs are a
+   Gaussian approximation of roughly half that width, which is the largest a
+   4-row band can feed the vertical passes anyway.
+
+   The soft shapes (cgl_canvas_fill_rect_soft / _disc_soft) are **not** limited
+   by this: their feather is an analytic ramp, so it costs O(1) per pixel rather
+   than O(radius) and can be as wide as the shape. */
+#ifndef CGL_CFG_BLUR_MAX_RADIUS
+#define CGL_CFG_BLUR_MAX_RADIUS 16
+#endif
+
+/* Box passes per direction in `cgl_canvas_box_blur()`: one is a true box filter
+   (a trapezoid profile with visible corners), three approximate a Gaussian
+   closely enough that the difference is not visible on a 5-6-5 panel. Each pass
+   is one add + one subtract per pixel, both directions together, so the cost is
+   linear in this number and it is worth leaving at 3. */
+#ifndef CGL_CFG_BLUR_PASSES
+#define CGL_CFG_BLUR_PASSES 3
+#endif
+
+/* --------------------------------------------------------------------------
+ * Gesture thresholds (cgl_touch.h)
+ *
+ * The four numbers that decide what a finger motion "was". They are compile-time
+ * because they belong to the panel and the finger, not to a page: a 320x172
+ * panel behind a 1 mm cover glass and a 800x480 one behind 3 mm need different
+ * answers, and a page that tuned them itself would disagree with its siblings.
+ *
+ * CGL_CFG_TOUCH_SLOP_PX is the movement that turns a press into a drag. It is
+ * deliberately larger than a pixel: a finger never holds still, and a slop of
+ * 1 px makes every tap a micro-drag that never fires the tap.
+ *
+ * CGL_CFG_TOUCH_LONG_MS is the press duration that makes it a long press. 600 ms
+ * is the value the rest of the mobile world settled on and it is what makes
+ * "long press to go back" feel the same here as on the phone in the user's other
+ * hand -- which matters because the demo translates a long key press into
+ * CGL_EV_BACK.
+ * ------------------------------------------------------------------------ */
+#ifndef CGL_CFG_TOUCH_SLOP_PX
+#define CGL_CFG_TOUCH_SLOP_PX 6
+#endif
+#ifndef CGL_CFG_TOUCH_SWIPE_MIN_PX
+#define CGL_CFG_TOUCH_SWIPE_MIN_PX 30
+#endif
+#ifndef CGL_CFG_TOUCH_SWIPE_MIN_SPEED_PX_S
+#define CGL_CFG_TOUCH_SWIPE_MIN_SPEED_PX_S 500
+#endif
+#ifndef CGL_CFG_TOUCH_LONG_MS
+#define CGL_CFG_TOUCH_LONG_MS 600
+#endif
+
+/* Travel time of a cgl_toggle's knob, in milliseconds (cgl_toggle.h).
+   Short on purpose: a switch is a direct-manipulation control, and anything
+   past ~200 ms reads as lag rather than as animation. */
+#ifndef CGL_CFG_TOGGLE_MS
+#define CGL_CFG_TOGGLE_MS 160u
+#endif
+
+/* Largest integer upscale a cgl_icon_t will apply to a 1-bit mask (cgl_icon.h).
+
+   The cap exists to bound the **work**, not to save RAM: drawing an icon is one
+   filled square per set bit, so the cost grows with `scale^2` and a mask scaled by
+   a careless number can cost more than the whole rest of the page. 8 turns a 16 px
+   asset into 128 px, which is already a "hero" size on a 320x172 panel.
+
+   A `scale` of 0 or above this is **refused and counted**
+   (`cgl_icon_rejected()`), not clamped: a caller asking for 0 wants "invisible"
+   (which is `cgl_widget_set_visible()`), and silently turning that into 1 would
+   make a typo look like a feature. */
+#ifndef CGL_CFG_ICON_MAX_SCALE
+#define CGL_CFG_ICON_MAX_SCALE 8
+#endif
+
+/* Largest integer upscale a cgl_image_t / cgl_sprite_t will apply (cgl_image.h).
+ *
+ * The reason it exists is identical to CGL_CFG_ICON_MAX_SCALE's, and the value
+ * is deliberately the same: drawing one source pixel costs one `scale` x `scale`
+ * block, so the cost grows with scale^2 and an uncapped number can cost more
+ * than the whole rest of the page. 8 turns an 80 px asset into 640 px, which is
+ * already wider than the reference panel -- past this the cap is protecting
+ * against a typo, not against a design.
+ *
+ * There is deliberately **no `CGL_CFG_IMAGE` switch**, unlike CGL_CFG_ARC /
+ * CGL_CFG_WATCH above. The difference is who pays: those two modules carry
+ * hundreds of bytes of baked tables and a watch face, so an application that
+ * draws no circles should not link them. The image module carries **no tables of
+ * its own** -- every byte of it is the application's asset -- and the linker
+ * already does the job: `libcytgl.a` pulls `cgl_image.o` in only when something
+ * references a `cgl_image_*` symbol, and `--gc-sections` drops whatever the
+ * application does not use. A switch would be a second way to say that, and the
+ * manual has already learned that lesson twice (see the CGL_CFG_WATCH note).
+ *
+ * The cap is a compile-time number but the runtime value is a plain `uint8_t`,
+ * so "did I exceed it" is observable through `cgl_image_rejected()` rather than
+ * something a caller has to infer from a clamped field. */
+#ifndef CGL_CFG_IMAGE_MAX_SCALE
+#define CGL_CFG_IMAGE_MAX_SCALE 8
+#endif
+
+/* Thickness of a cgl_list's scrollbar, in pixels (cgl_list.h), reserved on the
+   right edge of the list's frame.
+
+   The bar is drawn **inside** the row rectangle and the text is inset by it, so
+   the value is a layout decision and not just a decoration width: a list too
+   narrow for `CGL_CFG_LIST_BAR_W` + one character still hides the bar (and reports
+   it through cgl_list_visible_count()), rather than overlapping the text. */
+#ifndef CGL_CFG_LIST_BAR_W
+#define CGL_CFG_LIST_BAR_W 3
+#endif
+
 /* Maximum number of **direct** children one widget may have. It is enforced:
    cgl_widget_add_child() returns false beyond it and counts the rejection in
    cgl_widget_children_dropped().
